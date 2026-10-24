@@ -1,0 +1,133 @@
+---
+title: "DeverDesk: An Open-Source Workbench for Indie Developers, With Tasks, Projects, Money and Time in One Place"
+description: "DeverDesk is an open-source workbench for indie developers that keeps tasks, side projects, money and time in one place. Try it in your browser, or deploy it free to your own Cloudflare and connect AI assistants."
+published: "2026-10-24"
+locale: "en"
+tags:
+  - "Open Source"
+  - "Cloudflare"
+  - "AI"
+draft: false
+pinned: false
+translationKey: "deverdesk-workbench"
+---
+
+DeverDesk is an open-source workbench I built for indie developers who run several side projects at once. Tasks, projects, money, tracked time and weekly reviews sit in one place, and they are linked: every task, every block of time and every payment can belong to a project, so the Projects page shows how far each project has come, how many hours it took this month and how much it brought in. There are two editions. The local edition opens in a browser with nothing to install and keeps your data in that browser. The cloud edition runs in your own Cloudflare account, syncs between your phone and computer, and stays within Cloudflare's free tier for one person. The code is open source under AGPL-3.0, with no paid tier and no locked features.
+
+- Website: [deverdesk.com](https://deverdesk.com/en/)
+- Live demo: [app.deverdesk.com](https://app.deverdesk.com), no sign-up, and your data stays in your browser
+- Repository: [evepupil/DeverDesk](https://github.com/evepupil/DeverDesk)
+
+![DeverDesk's Today page: today's plan with two unfinished tasks from earlier days on the left, the timeline in the middle, and routines, net income against the monthly target and pending payments on the right](/images/posts/deverdesk-workbench/today-en.webp)
+
+## What the workbench covers
+
+When one person runs several side projects, the information ends up in several tools: a to-do list knows what you promised, a calendar knows which days were busy, and a spreadsheet knows the money. DeverDesk ties these records together through projects. In the demo's sample data, the sidebar lists six projects: Template Store, API Relay, Developer Blog, Paid Consulting, Newsletter and Frontend Mini-Course. Tasks, timer entries and payments can each be filed under one of them, and personal errands that belong to no project can be recorded too.
+
+The eight views fall into four groups:
+
+| Job                | Views                      | What you can do                                                                                                                                                                          |
+| ------------------ | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Plan your time     | Today, Week                | Drag tasks onto a timeline, drag the bottom edge to change duration, or auto-schedule the day; a capacity bar marks what doesn't fit; move earlier unfinished work to today in one click |
+| Keep track of work | Tasks, Routines            | Switch between board and list, grouped by status, project or priority; daily, weekly and monthly routines with streaks                                                                   |
+| Track money        | Ledger                     | Pending payments stay pinned on top, with an alert once the agreed date passes; mark entries as received or refunded; export a spreadsheet                                               |
+| See progress       | Projects, Insights, Review | Projects on a board by stage: idea, building, running; Insights switches one trend chart between net income, time tracked, hourly rate and tasks done; a weekly summary written for you  |
+
+Capturing a task takes one line. Type `Write report 30m #blog tomorrow !!` into quick add and it becomes 30 minutes, project Developer Blog, tomorrow, high priority; English and Chinese syntax both work. Ctrl / ⌘ K opens the command palette, which searches tasks, projects and ledger entries.
+
+![The Projects page: a board with Idea, Building and Running columns; each card shows this month's income, hours spent, progress toward the monthly goal and the next milestone](/images/posts/deverdesk-workbench/projects-en.webp)
+
+The Ledger keeps money you are still waiting for in its own group at the top. Give a pending entry the date you agreed on, and if it isn't marked as received by then, an alert appears in the top-right corner. In the sample data below, a sponsorship deposit is 4 days overdue and two other payments are due on October 5.
+
+![The Ledger: three pending payments on top, marked "4 days overdue" and "Due 10/5"; received entries below, grouped by month with project, category and payment channel](/images/posts/deverdesk-workbench/ledger-en.webp)
+
+## Where your data lives: local and cloud editions
+
+Both editions come from the same code, and a build-time switch picks one:
+
+|                       | Local edition          | Cloud edition                                |
+| --------------------- | ---------------------- | -------------------------------------------- |
+| Where your data lives | In this browser only   | A D1 database in your own Cloudflare account |
+| Multiple devices      | No sync                | Syncs record by record and works offline     |
+| Sign-in               | None                   | A passcode, or Cloudflare Access             |
+| How to get it         | Open app.deverdesk.com | Deploy it to your own Cloudflare             |
+
+D1 is Cloudflare's SQLite database. In the cloud edition, a change is saved in the browser first and queued for upload, then the browser pulls new records from your other devices. Offline, the queue stays on the device and uploads once you reconnect. If two devices edit the same record, the version with the later edit time wins, and every other record still merges one by one. Neither edition sends your data through my servers: the local edition keeps it in your browser, and the cloud edition keeps it in your own Cloudflare account. To move from the local edition to the cloud edition, export a backup and import it. More details are in [Local or cloud: where your data actually lives](https://deverdesk.com/en/blog/local-vs-cloud/).
+
+## Deploy it to your own Cloudflare
+
+The cloud edition has three parts: static pages exported by Next.js, a Cloudflare Worker that serves the API, and a D1 database, all deployed together as one Worker. Day-to-day use by one person stays far below Cloudflare's free tier.
+
+The quickest way is the "Deploy to Cloudflare" button in the README. After you authorize GitHub, Cloudflare copies the repository into your account and creates the D1 database. You set a passcode in `DEVERDESK_PASSWORD`, open the `*.workers.dev` address you are given, and sign in. Whenever you push to that copy later, it redeploys on its own.
+
+You can also deploy from the command line with Node.js 22+ and pnpm 10:
+
+```bash
+git clone https://github.com/evepupil/DeverDesk.git
+cd DeverDesk
+pnpm install
+pnpm exec wrangler login
+pnpm build
+pnpm run deploy
+pnpm exec wrangler secret put DEVERDESK_PASSWORD
+```
+
+`pnpm run deploy` applies the database migrations before deploying the Worker. A passcode sign-in lasts 30 days, and 10 wrong attempts from the same IP lock sign-in for 15 minutes. You can also put the Worker behind Cloudflare Access and use its sign-in instead. To use your own domain, add a custom domain to the Worker in the Cloudflare dashboard. The full steps are in [Deploy DeverDesk to your own Cloudflare in five minutes](https://deverdesk.com/en/blog/deploy-to-cloudflare/).
+
+## Let AI assistants log and plan for you
+
+The cloud edition is also an MCP server at `https://your-domain/mcp`. MCP is a common protocol that lets AI assistants call outside tools. Once connected, you can tell your assistant things like "What's left on my list today?", "Log 200 of income for Template Store" or "Fit my unscheduled tasks into today's free time."
+
+| Client                                | How it connects                                                                                                                                  |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude Code, Codex, Cursor, VS Code   | Create a token under Connect AI and copy the configuration for your client, or enter just the address and approve the connection in your browser |
+| ChatGPT, Claude on the web and mobile | Add the connector address, then sign in on DeverDesk's authorization page, pick a permission and choose Allow                                    |
+
+For Claude Code with a token:
+
+```bash
+claude mcp add --transport http deverdesk https://your-domain/mcp \
+  --header "Authorization: Bearer dd_your_token"
+```
+
+Each connection gets one permission level. Read only can only read your data. Propose is the default: the changes it wants wait in a queue until you accept them under AI activity. Write applies changes right away, and you can undo them at any time. Every change an assistant makes is recorded, and deleting or changing more than ten records at once shows you a preview first. The full guide is [Connect your AI assistant to DeverDesk: MCP and OAuth](https://deverdesk.com/en/blog/connect-ai/).
+
+## Coding time, logged automatically
+
+If you write code with Claude Code or Codex, a small recorder on your machine can log your coding time and tasks to the right project. Add the project folder's name under the project's Directory names, create a token with the Write permission under Connect AI, then install the Claude Code plugin:
+
+```bash
+claude plugin marketplace add evepupil/DeverDesk
+claude plugin install deverdesk@deverdesk --config server_url=https://your-domain --config token=dd_your_token
+```
+
+For Codex, download `integrations/claude-code/bin/deverdesk-recorder` from the repository and run `node deverdesk-recorder setup --url https://your-domain --token dd_your_token --install-codex-hooks`. The recorder follows these rules:
+
+| What    | Rule                                                                                                                                                                                                                        |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Time    | A message from you starts the clock, and 15 minutes without activity stops it; an AI running on its own counts for at most 15 minutes; parallel windows share the time, so the total never exceeds real elapsed time        |
+| Tasks   | The work between one commit and the next becomes a completed task named after the commit message; tiny commits fold into the previous task; writing `Closes T-123` in the message completes the existing task T-123 instead |
+| Uploads | Only folders bound to a project are uploaded; everything else stays on your machine in `~/.deverdesk`                                                                                                                       |
+
+Tasks show up about 15 minutes after the commit. The Today page adds a thin "actual" rail beside the timeline, so you can compare the time you planned with the time you spent.
+
+## If you want to try it
+
+Start with the [live demo](https://app.deverdesk.com). It is the local edition with sample data, and your changes stay in your browser. When you want the same data on your phone and computer, deploy the cloud edition and import your local backup into it.
+
+Local development needs Node.js 22+ and pnpm 10. `pnpm dev` runs the pages on port 3000 and the API on port 8787, with the local passcode `dev`; `pnpm dev:local` runs only the local edition's pages, without the API or a database. The pages use a static Next.js 16 export, React 19, TypeScript in strict mode, Tailwind CSS 4 and shadcn/ui; the backend is Cloudflare Workers and D1. Besides Vitest unit tests, the repository has two check scripts: `pnpm probe` uses Edge to click through the core actions in the built local edition, in both English and Chinese, and `pnpm e2e` starts the API locally and simulates two devices signing in and syncing with each other.
+
+To read the code, start with `src/domain/`, which holds only calculation logic such as scheduling, routines, money, metrics and quick-add parsing. `worker/` covers sign-in, sync, the MCP server and the automation API, and `docs/roadmap.md` records the milestones and each module's design. One item on the roadmap is still open: importing income automatically from payment platforms. Questions and suggestions are welcome in [GitHub Issues](https://github.com/evepupil/DeverDesk/issues).
+
+## References
+
+- [DeverDesk website](https://deverdesk.com/en/)
+- [evepupil/DeverDesk](https://github.com/evepupil/DeverDesk)
+- [DeverDesk changelog](https://deverdesk.com/en/changelog/)
+- [Why we built DeverDesk](https://deverdesk.com/en/blog/why-deverdesk/)
+- [Local or cloud: where your data actually lives](https://deverdesk.com/en/blog/local-vs-cloud/)
+- [Deploy DeverDesk to your own Cloudflare in five minutes](https://deverdesk.com/en/blog/deploy-to-cloudflare/)
+- [Connect your AI assistant to DeverDesk: MCP and OAuth](https://deverdesk.com/en/blog/connect-ai/)
+- [Quick add: capture a task in one line](https://deverdesk.com/en/blog/quick-add/)
+- [Model Context Protocol](https://modelcontextprotocol.io)
+- [Cloudflare D1](https://developers.cloudflare.com/d1/)
