@@ -1,0 +1,138 @@
+---
+title: "Which AMD GPUs Can Run Local AI on Windows and Linux in October 2026?"
+description: "An October 28, 2026 checklist for AMD RX 6000, 7000 and 9000 GPUs and Ryzen AI graphics in Ollama, llama.cpp and ComfyUI. Separates Windows, Linux, WSL and community evidence; no hardware benchmarks."
+published: "2026-11-03"
+locale: "en"
+tags:
+  - "postmortem"
+  - "AI"
+draft: false
+pinned: false
+translationKey: "amd-local-ai-hardware-compatibility-2026-10"
+---
+
+AMD GPUs have official routes for running local language models and ComfyUI, but support for the same card varies by operating system and application. Several RX 7000, RX 9000 and Ryzen AI Max models are explicitly listed; RX 6000 and older cards require closer checks of the application and backend. This checklist reflects research completed on October 28, 2026, without hardware testing or speed and stability comparisons.
+
+## Problem details
+
+Whether you already own an AMD GPU or plan to buy one for AI, the useful question is which application can use that exact card on your operating system. A generic claim of AMD support, or the amount of VRAM alone, does not identify an installation that will work.
+
+Ollama listings in the table below refer specifically to its **ROCm backend lists**. ROCm is AMD's GPU compute software environment. Vulkan provides a separate route through the graphics driver, with different coverage. A missing entry means that the checked version does not explicitly list the card; it does not establish that the hardware cannot run the workload.
+
+| Hardware                                       | Local language model route                                                                                                 | ComfyUI image generation route                                                                                            |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| RX 9070 / RX 9070 XT, RX 9060 / RX 9060 XT     | Listed for Ollama's Linux ROCm backend; absent from its Windows ROCm list, with Vulkan available for further investigation | Corresponding models appear in the official Windows manual installation examples                                          |
+| RX 7900 XTX / RX 7900 XT / RX 7900 GRE         | Listed for Ollama ROCm on both Windows and Linux                                                                           | XT / XTX appear in the official examples; check the GPU target table separately for GRE                                   |
+| RX 7800 XT / RX 7700 XT                        | Listed for Ollama ROCm on both Windows and Linux                                                                           | Listed in the official manual installation examples                                                                       |
+| RX 7600 / RX 7600 XT                           | Listed for Ollama ROCm on both Windows and Linux                                                                           | Listed in the official manual installation examples                                                                       |
+| RX 6800 / RX 6800 XT, RX 6900 XT / RX 6950 XT  | Listed for Ollama ROCm on Linux; its Windows documentation offers Vulkan as a fallback for some RX 6000 systems            | The official documentation mentions RDNA 2, without establishing that every workflow works on these models                |
+| RX 6600 / RX 6700 XT                           | Absent from the checked Ollama ROCm lists; investigate the Vulkan requirements of llama.cpp or Ollama                      | Requires evidence for the exact card and software version; another card from the same generation is insufficient          |
+| RX 5700 XT                                     | Check the specific backend and distribution separately                                                                     | A versioned community execution log exists, representing one user's configuration                                         |
+| RX 580 / RX 590, Vega 56 / Vega 64, Radeon VII | Insufficient model-specific, versioned evidence for a general recommendation                                               | Check historical forks and third-party packages individually; generic AMD support is insufficient for a purchase decision |
+| Ryzen AI Max+ 395                              | Listed by Ollama on Linux and in a dedicated WSL compatibility matrix                                                      | The official examples include the Strix Halo architecture                                                                 |
+
+The first four rows are based on Ollama's hardware documentation and ComfyUI's official installation instructions. They establish documented routes, without guaranteeing every model, quantization format or custom node. This table excludes Instinct data-center accelerators such as the MI300; their support matrices cannot establish support for consumer Radeon cards.
+
+## Investigation and cause
+
+### Graphics drivers, compute environments and applications have separate lists
+
+A graphics driver detecting a card establishes support at the display-driver layer. HIP SDK is AMD's GPU development toolkit; its support for a model does not establish that a particular PyTorch package includes the compute kernels that model needs.
+
+Applications also choose their own backends and dependency versions. Ollama's Linux ROCm list includes cards such as the RX 6800 and RX 6900 XT, while AMD's current unified ROCm 10.1.0 matrix does not list those consumer RX 6000 cards. The documents describe different software scopes and cannot be merged into a universal AI compatibility list.
+
+The Vulkan backend in llama.cpp does not use PyTorch either. It has independent driver and device-feature requirements, so absence from AMD's official ROCm list does not establish that local language model inference is impossible.
+
+### Older documentation remains online with different installation requirements
+
+AMD's older Radeon/Ryzen documentation covers releases through ROCm 7.2.1. Documentation moved into the unified site starting with ROCm Core SDK 7.13.0. The older pages remain accessible, but their operating system, driver and framework versions must be read as an older combination.
+
+For example, the older Windows PyTorch instructions require Python 3.12. ComfyUI's official Windows manual instructions on October 28 instead use Windows 11, 64-bit Python 3.13 and ROCm 10.0 multi-architecture PyTorch packages. Applying the older restrictions to the newer route, or taking half the commands from each guide, breaks that version correspondence.
+
+### AMD's web tables change with the selected GPU
+
+The ROCm 10.1.0 framework matrix filters cells by operating system and GPU family. Its Linux PyTorch cell for Radeon/Ryzen lists only **2.14.0**. The conditional cell for Instinct in the same row lists 2.14.0, 2.13.0 and 2.12.0.
+
+Copying all the page text flattens those cells together and can make the three versions appear equally supported on consumer cards. Check the document version, selected GPU and operating system together instead of stopping at a framework version found in search results.
+
+## Resolution
+
+### For language models, choose the application and operating system first
+
+If your exact card appears in Ollama's list for your operating system, start with its official package and the documented driver requirements. The Linux page requires the AMD ROCm v7 driver. The Windows page requires a ROCm v7 / HIP7-capable driver stack or a Vulkan-capable Radeon driver.
+
+Some Windows RX 6000 systems cannot expose ROCm v7 through current drivers, so Ollama recommends Vulkan as a fallback for those systems. The documentation says an installed Vulkan backend is enabled by default. That is not a stability guarantee for every card; systems combining integrated and discrete graphics also need to confirm which GPU is selected.
+
+If you need more control over packages or builds, examine llama.cpp's Vulkan and HIP routes separately. The checked Vulkan code requires at least Vulkan 1.2 and tests device capabilities such as 16-bit storage. HIP requires matching ROCm and GPU compilation targets. The Linux `HSA_OVERRIDE_GFX_VERSION` option experiments with a nearby target; it is not a universal driver fix and cannot be copied directly to Windows.
+
+### For ComfyUI, keep one installation route intact
+
+By the research cutoff, ComfyUI offered an official `ComfyUI_windows_portable_amd.7z` package. It appears in the v0.43.0 release assets, providing a Windows AMD package with an explicit release reference to investigate.
+
+For manual installation, the official README at that time specifies:
+
+| Platform | Documented environment for that version                                                                                             | Example hardware                                                                          |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Windows  | Windows 11, 64-bit Python 3.13, a current AMD driver, and ROCm 10.0 / PyTorch 2.13 multi-architecture packages; no separate HIP SDK | RX 9070 / XT, 9060 / XT, 7900 XT / XTX, 7700 XT / 7800 XT, 7600 / XT, Ryzen AI Max / Max+ |
+| Linux    | PyTorch packages from the ROCm 7.2 index                                                                                            | Check the specific hardware requirements for the application and driver versions          |
+
+The Windows multi-architecture packages use `device-*` extras to select GPU kernels. Official examples include `device-gfx1100` and `device-gfx1101`; `gfx` identifies a GPU architecture to the software. If your card is missing from the examples, check AMD's target table instead of guessing a value from a similar model.
+
+Portable packages, the desktop application and manual installations may use different dependencies. Do not replace portable-package dependencies with a desktop environment file or substitute PyTorch from an unrelated guide. A workflow using a custom node with its own GPU extension also needs that node's compatibility documentation.
+
+### Check WSL separately and identify integrated graphics by the full processor model
+
+WSL runs a Linux environment inside Windows. AMD provides dedicated drivers and support documentation for it; native Linux support cannot simply be copied across.
+
+The older ROCm 7.2 matrix pairs with Adrenalin 26.1.1. The later ROCDXG guide uses Adrenalin 26.2.2 and points to `librocdxg`, which lets compute software in WSL use the Windows GPU driver. Combining a PyTorch entry from the older matrix with the newer driver route does not produce a verified configuration.
+
+A fixed version of AMD's `librocdxg` matrix lists APUs including Ryzen AI Max+ 395, AI Max 390 and AI Max 385, establishing a WSL route for some integrated GPUs. This does not extend to every Ryzen processor. A 7840HS or 8845HS sharing the Radeon 780M name cannot inherit an official listing from the integrated GPU name alone.
+
+Ryzen AI Max's large unified memory indicates that the CPU and GPU can share a large memory pool; it does not establish inference speed for a model. An NPU is a separate specialized compute unit, and its model support cannot establish GPU support either.
+
+### Preserve specific evidence for older cards instead of buying on architecture claims
+
+One RX 5700 XT community report contains ComfyUI 0.19.3, PyTorch `2.13.0a0+rocm7.13.0a20260423` and a completed-task log. It is a useful starting point for investigation, without establishing stable support for the entire RX 5700 family, every workflow or current releases.
+
+The current upstream ZLUDA FAQ specifies RX 5000-series and newer GPUs, excluding older consumer architectures such as Polaris and Vega. RX 400/500 routes in historical ComfyUI-Zluda forks need to be assessed with their original dependencies. DirectML is another compute interface; the application, plugin and individual operator support still need checking.
+
+Owners of older cards can investigate evidence matching the exact hardware, operating system and application version. For a new purchase, detecting the GPU or finding a successful report for another card with the same architecture is insufficient.
+
+## Verification results
+
+This investigation verified documented support statements, the existence of release packages and the limits of public reports. It checked the Windows/Linux list differences, ComfyUI's AMD portable asset and the GPU filters in AMD's matrix. No GPU, model or ComfyUI workflow was run, so there are no measured speed, VRAM usage or stability results.
+
+After installing, first confirm that the software can access the GPU. ROCm PyTorch still reports devices through the `torch.cuda` interface. In the matching Python environment, run:
+
+```bash
+python -c "import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'GPU unavailable')"
+```
+
+Listing a device establishes only that PyTorch can access it. Complete a real task with the intended model or workflow to check the operators and extension nodes as well.
+
+After loading a model in Ollama, run:
+
+```bash
+ollama ps
+```
+
+According to its documentation, `100% GPU` in the `PROCESSOR` column means the model is loaded entirely onto the GPU, `100% CPU` means it is entirely in system memory, and a CPU/GPU percentage indicates a split. Receiving a text response alone does not establish that GPU acceleration is active.
+
+These commands are post-installation checks, not hardware verification performed for this article. Before relying on a setup or buying a card, record the full driver, application and model versions and validate the tasks you intend to use.
+
+## References
+
+The research cutoff is October 28, 2026; publication is November 3, 2026. Some online documentation will continue to change. Versioned links preserve the conditions checked at the time.
+
+1. [Ollama hardware support lists](https://docs.ollama.com/gpu)
+2. [Ollama Windows installation and driver requirements](https://docs.ollama.com/windows)
+3. [Ollama FAQ: checking whether a model is loaded onto the GPU](https://docs.ollama.com/faq)
+4. [ComfyUI README at commit 4845e7a3](https://github.com/Comfy-Org/ComfyUI/blob/4845e7a3ffc48a6961f15824239e9042cc7d4ad1/README.md)
+5. [ComfyUI v0.43.0 release assets](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.43.0)
+6. [llama.cpp build instructions at commit 604cc430](https://github.com/ggml-org/llama.cpp/blob/604cc430239c76ff636c443e3400bf552b750421/docs/build.md)
+7. [AMD ROCm 10.1.0 compatibility matrix](https://rocm.docs.amd.com/en/docs-10.1.0/compatibility/compatibility-matrix.html)
+8. [AMD's older Radeon/Ryzen Windows support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityrad/windows/windows_compatibility.html)
+9. [AMD WSL ROCDXG installation guide](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/wsl/howto_wsl.html)
+10. [librocdxg WSL compatibility matrix at commit a2baffea](https://github.com/ROCm/librocdxg/blob/a2baffea281f3adb4c16674876426fb6bec3674f/README.md)
+11. [Upstream ZLUDA FAQ](https://github.com/vosen/ZLUDA/blob/master/docs/src/faq.md)
+12. [RX 5700 XT community execution report](https://github.com/patientx-cfz/comfyui-rocm/issues/33)
