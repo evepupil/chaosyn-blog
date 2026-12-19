@@ -1,0 +1,180 @@
+---
+title: "Cloudflare MCP 下线 /sse 后怎么迁移：无状态 /mcp 与 2026 新规速查"
+description: "梳理 2026 年 7 月至 12 月 Cloudflare MCP 的关键变更：/sse 返回 410 下线、McpAgent 冻结、createMcpHandler 无状态迁移与双轨过渡代码，以及按需提权、技能分发和告警推送。"
+published: "2026-12-20"
+locale: "zh-CN"
+tags:
+  - "Cloudflare"
+  - "AI"
+  - "MCP"
+draft: false
+pinned: false
+translationKey: "cloudflare-mcp-sse-retirement-and-stateless-migration"
+---
+
+如果之前在 Claude、Cursor、ChatGPT 或自建 Worker 里接过 Cloudflare 的 MCP 服务，到了 2026 年底有两个变化最容易让人踩坑：一是旧的 `/sse` 地址从 **2026 年 10 月 22 日**起直接返回 `410 Gone`；二是官方明确冻结了老的 `McpAgent`（基于 Durable Object 的有状态写法），新项目统一改用无状态的 `createMcpHandler`。这篇文章按官方文档和 2026 年更新日志，把影响面、迁移步骤、双轨过渡写法和几项顺手能用上的新能力一次理清。
+
+## 2026 下半年 Cloudflare MCP 关键变更时间线
+
+下面的日期和结论全部来自 Cloudflare 官方文档与 changelog（截至 2026 年 12 月 20 日）：
+
+| 日期       | 变更内容                                                                                   | 对你的实际影响                                                                                 |
+| ---------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| 2026-07-27 | Agents SDK `v0.20.0` 支持 MCP `2026-07-28` 规范与 SDK v2（`@modelcontextprotocol/server`） | `McpAgent` 和 `experimental_createMcpHandler` 标记弃用并停止新特性开发                         |
+| 2026-07-28 | Cloudflare 各产品托管 MCP 支持无状态 `2026-07-28` 请求                                     | 每次请求创建全新实例，不再依赖 MCP 协议会话和专用 Durable Object；当时 `/sse` 暂时作为别名兼容 |
+| 2026-08-25 | MCP Server Portal 支持无状态 MCP `2026-07-28`                                              | Portal 的客户端侧和上游侧各自独立协商协议，可分开升级                                          |
+| 2026-09-22 | MCP Server Portal 支持接入内网私有 MCP                                                     | 可经 Cloudflare Tunnel / Mesh + Gateway 连接内网地址，不用把 MCP 直接暴露公网                  |
+| 2026-10-01 | Workers OAuth Provider v1 发布                                                             | 拆分授权服务与 MCP 服务，支持按需提权与 MCP `2026-07-28`                                       |
+| 2026-10-10 | `mcp.cloudflare.com/mcp` 上线 Skills over MCP 扩展                                         | 支持该扩展的客户端可通过 `skills/list` 拉取 Cloudflare 官方技能                                |
+| 2026-10-13 | Workers Issues 支持作为 MCP Events 主动推送                                                | Agent 不用轮询，可订阅线上报错事件（`cloudflare.alert.workers_observability_real_time_issue`） |
+| 2026-10-19 | Cloudflare API MCP 支持按需提权（Step-Up Authorization）                                   | 连接时可选 `Minimal` 最小权限，后续用到高权限工具时再弹窗追加授权                              |
+| 2026-10-22 | Cloudflare 产品 MCP 彻底停用 `/sse`                                                        | 请求 `/sse` 直接返回 `410 Gone`，并在响应中提示对应的 `/mcp` 地址                              |
+| 2026-12-18 | MCP Server Portal 支持企业托管授权（EMA）                                                  | 支持 Okta Cross App Access（XAA）等企业单点透传，不必对每个上游 MCP 重复登录                   |
+
+## 架构变化：有状态 `/sse` 切换到无状态 `/mcp`
+
+```mermaid
+flowchart LR
+    client["MCP 客户端"]
+    router["Worker 入口 fetch()"]
+    stateless["无状态车道：createMcpHandler<br/>(SDK v2 @modelcontextprotocol/server)"]
+    legacy["临时旧车道：McpAgent / createLegacyMcpHandler<br/>(SDK v1，仅迁移期保留)"]
+
+    client -->|"Streamable HTTP /mcp"| router
+    router -->|"常规请求 / 2026-07-28"| stateless
+    router -->|"isLegacyRequest() 命中会话特性"| legacy
+```
+
+过去接远程 MCP，服务端通常要靠 Durable Object（Cloudflare 提供的单实例有状态存储和计算节点）长期维持会话、事件回放和独立 GET 流。新方案改成**每个请求临时构造一次轻量服务实例、处理完就结束**，好处很直接：省掉仅用于协议层的 Durable Object 开销和状态同步烦恼，也能同时服务新版 `2026-07-28` 客户端和只发普通请求的老版 `2025` Streamable HTTP 客户端。
+
+## 第一步：客户端先修掉 `/sse` 的 `410 Gone`
+
+如果你的编辑器或聊天工具里还写着类似 `https://docs.mcp.cloudflare.com/sse` 的地址：
+
+1. 把路径后缀从 `/sse` 改成 `/mcp`（例如 `https://docs.mcp.cloudflare.com/mcp`）。
+2. 如果客户端里强制锁定了 SSE 传输方式，改回 Streamable HTTP 或自动探测。
+3. 以前通过 `/sse` 登录授权过的连接，切换后需要重新走一次 OAuth 登录。
+
+已经配置成 `/mcp` 的连接不受这次下线影响。如果你用站内之前介绍的 [ChatGPT 网页版接入自建 MCP](/posts/chatgpt-mcp-3a94342e) 方案，MCP Portal 本身也暴露 `/mcp`，只要检查上游地址和客户端填写的 Portal 地址都以 `/mcp` 结尾即可。
+
+## 第二步：自建 Worker MCP 迁到 `createMcpHandler`
+
+### 1. 固定安装 SDK v2 依赖
+
+`@modelcontextprotocol/server` 是 `agents` 的可选同行依赖（peer dependency），包管理器不会自动装上，需要手动指定与当前 Agents SDK 匹配的精确版本（官方文档示例为 `2.3.1`）：
+
+```bash
+pnpm add agents @modelcontextprotocol/server@2.3.1 zod
+```
+
+### 2. 把服务定义放进工厂函数
+
+```ts
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
+
+function createServer() {
+  const server = new McpServer({
+    name: "example-server",
+    version: "1.0.0",
+  });
+
+  server.registerTool(
+    "hello",
+    {
+      description: "返回一句问候",
+      inputSchema: { name: z.string().optional() },
+    },
+    async ({ name }) => ({
+      content: [{ type: "text", text: `Hello, ${name ?? "World"}!` }],
+    }),
+  );
+
+  return server;
+}
+
+export default {
+  fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    return createMcpHandler(createServer)(request, env, ctx);
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+迁移时有两个非常容易踩错的写法：
+
+- **传工厂函数本身，别传实例**：SDK v1 的写法是 `createMcpHandler(createServer())`，SDK v2 要改成 `createMcpHandler(createServer)`，确保并发请求彼此隔离，不会共用同一个已连接的 server 对象。
+- **保留对象形式的默认导出**：别简写成 `export default createMcpHandler(createServer)`。Wrangler 会把直接默认导出的函数当成 `WorkerEntrypoint` 类来解析，必须包裹在 `export default { fetch(...) { ... } }` 里。
+
+### 3. 只有客户端 helpers 时改导入路径
+
+如果某个模块只用到 `RPCClientTransport`、`RPC_DO_PREFIX` 或 `McpClientOptions`，改成从 `agents/mcp/client` 导入。继续从 `agents/mcp` 导入会顺带加载旧版 `@modelcontextprotocol/sdk`。
+
+## 第三步：什么时候需要保留临时双轨过渡？
+
+默认的 `legacy: "stateless"` 已经覆盖了普通的工具（tools）、资源（resources）和提示词（prompts）调用，但它**不提供完整会话传输**，具体限制包括：
+
+- 每次 POST 都新建 server 和 transport，不保存 MCP Session ID；
+- HTTP `GET` 和 `DELETE` 返回 `405`；
+- 服务端主动发起的 sampling、elicitation、roots 请求会直接失败；
+- 不支持独立流（standalone streams）、事件回放、会话删除和已发布的实验性 tasks。
+
+只有当你的服务确实依赖上述某项有状态能力时，才需要保留一条临时旧车道，用 `isLegacyRequest(request)` 分流。同时记得给旧的 `McpAgent` 继续保留 `@modelcontextprotocol/sdk`（v1）导入，**不要**把旧车道里的 `McpServer` 改成 `@modelcontextprotocol/server`：
+
+```ts
+import { isLegacyRequest } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { MyMcpAgent } from "./legacy-server";
+import { createServer } from "./server";
+
+const stateless = createMcpHandler(createServer, {
+  route: "/mcp",
+  legacy: "reject",
+});
+const legacy = MyMcpAgent.serve("/mcp");
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    if (await isLegacyRequest(request)) {
+      return legacy.fetch(request, env, ctx);
+    }
+    return stateless(request, env, ctx);
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+注意无状态车道上必须显式加上 `legacy: "reject"`；否则它默认的兼容模式会先把旧版请求吞掉，请求根本到不了下面的 `legacy` 分支。等所有客户端迁移完毕、老会话排空之后，再下线旧路由；清理专用 Durable Object 绑定时，建议单独分一步发布迁移配置。
+
+## 第四步：顺手排查的三项 2026 新能力
+
+迁完基础协议后，还有三个功能对日常开发比较实用：
+
+1. **接 `https://mcp.cloudflare.com/mcp` 时先选 `Minimal` 权限**：从 10 月 19 日起，Cloudflare API MCP 支持按需提权（Step-Up Authorization）。初次授权只给最小范围，等 Agent 真调用到需要更高权限的工具时，服务端会返回 `insufficient_scope` 质询，客户端再弹授权确认，已批准的权限会保留下来。
+2. **用 `Skills over MCP` 和 `Workers Issues` 减负**：支持扩展的客户端可以直接通过 `skills/list` 与 `skill://<name>/<path>` 读取官方技能；开启 Workers Issues 并授予 `Notifications Write` 与 `Workers Observability Write` 后，还可以订阅 `cloudflare.alert.workers_observability_real_time_issue`，线上报错直接推到 webhook，省掉定时轮询。
+3. **内网 MCP 不用再裸奔公网**：如果你已经按 [Cloudflare Tunnel 实现 ssh 穿透](/posts/cloudflare-tunnel-ssh-3bd4342e) 的思路把内网服务接进了 Tunnel，MCP Server Portal 现在支持开启 `Route traffic through Cloudflare Gateway` 直接访问私网主机名或内网 IP。不过 OAuth 的授权、令牌和动态注册（DCR）端点仍需能从公网访问。
+
+## 迁移前后的检查清单
+
+1. 清查所有客户端配置与文档，把残余的 `/sse` 全部改为 `/mcp`。
+2. 确认自建 MCP 服务依赖中是否还保留了必须有状态的功能（会话、事件回放、服务端主动推送、`DELETE` 销会话）。
+3. 单独测一遍新版无状态客户端（走 `server/discover`）与旧版 Streamable HTTP 客户端（走 `initialize`）。
+4. 走过代理或 Portal 时，确认所需请求头完好、合法 `Origin` 放行、非法 `Origin` 返回 `403`。
+5. 如果升级了 `agents` 客户端，留意 `v0.20.0` 之前的旧 HTTP Session ID 因为缺少协议版本信息会被自动丢弃并重连，挂在老远程会话上的在途任务不会自动续跑。
+
+## 验证说明
+
+本文整理自截至 2026 年 12 月 20 日的 Cloudflare 官方文档与 changelog。代码示例和行为边界严格对照官方迁移指南核对，未在本仓库中执行生产环境双轨流量压测或 Durable Object 迁移演练。
+
+## 参考资料
+
+- [Cloudflare Changelog: Cloudflare MCP servers no longer serve /sse (2026-10-22)](https://developers.cloudflare.com/changelog/post/2026-10-22-cloudflare-mcp-servers-retire-sse/)
+- [Cloudflare Docs: Migrate to MCP SDK v2](https://developers.cloudflare.com/agents/model-context-protocol/guides/migrate-to-mcp-sdk-v2/)
+- [Cloudflare Docs: MCP Server (`createMcpHandler`)](https://developers.cloudflare.com/agents/model-context-protocol/apis/handler-api/)
+- [Cloudflare Docs: `McpAgent` (deprecated)](https://developers.cloudflare.com/agents/model-context-protocol/apis/agent-api/)
+- [Cloudflare Changelog: Cloudflare API MCP server supports step-up authorization (2026-10-19)](https://developers.cloudflare.com/changelog/post/2026-10-19-cloudflare-mcp-step-up/)
+- [Cloudflare Changelog: Workers Issues as MCP Events (2026-10-13)](https://developers.cloudflare.com/changelog/post/2026-10-13-cloudflare-mcp-events/)
+- [Cloudflare Changelog: Cloudflare API MCP server serves Cloudflare skills (2026-10-10)](https://developers.cloudflare.com/changelog/post/2026-10-10-cloudflare-mcp-skills/)
+- [Cloudflare Changelog: Private MCP server support for MCP server portals (2026-09-22)](https://developers.cloudflare.com/changelog/post/2026-09-22-private-mcp-servers/)
+- [Cloudflare Changelog: MCP server portals support Enterprise-Managed Authorization (2026-12-18)](https://developers.cloudflare.com/changelog/post/2026-12-18-mcp-portals-ema/)
+- 站内：[ChatGPT 网页版接入自建 MCP](/posts/chatgpt-mcp-3a94342e)
+- 站内：[Cloudflare Tunnel 实现 ssh 穿透](/posts/cloudflare-tunnel-ssh-3bd4342e)

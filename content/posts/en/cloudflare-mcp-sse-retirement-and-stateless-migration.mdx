@@ -1,0 +1,178 @@
+---
+title: "Cloudflare MCP /sse Retirement and Stateless Migration Guide (2026)"
+description: "Track Cloudflare's late-2026 MCP updates—/sse returning 410 Gone, McpAgent deprecation, stateless createMcpHandler migration with dual-lane routing, step-up authorization, MCP events, and private MCP portals."
+published: "2026-12-20"
+locale: "en"
+tags:
+  - "Cloudflare"
+  - "AI"
+  - "MCP"
+draft: false
+pinned: false
+translationKey: "cloudflare-mcp-sse-retirement-and-stateless-migration"
+---
+
+If you connect Claude, Cursor, ChatGPT, or self-hosted Workers to Cloudflare MCP services, two late-2026 changes are most likely to break older setups: legacy `/sse` endpoints stopped working on **October 22, 2026** (returning `410 Gone`), and the stateful `McpAgent` class backed by Durable Objects is now deprecated and feature-frozen in favor of stateless `createMcpHandler`. This guide summarizes the official 2026 changelog timeline, client fixes, Worker migration code, dual-lane routing, and new platform features.
+
+## Late-2026 Cloudflare MCP Timeline
+
+All dates and behaviors below come directly from Cloudflare's official documentation and changelog (checked as of December 20, 2026):
+
+| Date       | Change                                                                                 | Practical Impact                                                                                                                 |
+| ---------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-07-27 | Agents SDK `v0.20.0` adds MCP `2026-07-28` and SDK v2 (`@modelcontextprotocol/server`) | `McpAgent` and `experimental_createMcpHandler` are deprecated and feature-frozen                                                 |
+| 2026-07-28 | Cloudflare product-specific MCP servers adopt stateless `2026-07-28` requests          | Each request builds a fresh server without protocol sessions or protocol-only Durable Objects; `/sse` briefly stayed as an alias |
+| 2026-08-25 | MCP server portals support stateless MCP `2026-07-28`                                  | Client and upstream legs negotiate protocol versions independently                                                               |
+| 2026-09-22 | MCP server portals add private MCP server routing                                      | Reach private hostnames/IPs over Tunnel or Mesh + Gateway without public exposure                                                |
+| 2026-10-01 | Workers OAuth Provider v1 ships                                                        | Splits authorization server from MCP servers, adds step-up auth and MCP `2026-07-28`                                             |
+| 2026-10-10 | `mcp.cloudflare.com/mcp` serves Cloudflare skills                                      | Compatible clients discover skills with `skills/list` and read `skill://<name>/<path>`                                           |
+| 2026-10-13 | Workers Issues exposed as MCP Events                                                   | Agents subscribe to `cloudflare.alert.workers_observability_real_time_issue` via webhook instead of polling                      |
+| 2026-10-19 | Cloudflare API MCP adds step-up authorization                                          | Start with `Minimal` consent scope and approve extra scopes on demand via `insufficient_scope`                                   |
+| 2026-10-22 | Product-specific Cloudflare MCP servers retire `/sse`                                  | Requests to `/sse` return `410 Gone` along with the new `/mcp` URL                                                               |
+| 2026-12-18 | MCP server portals add Enterprise-Managed Authorization (EMA)                          | Supports Okta Cross App Access (XAA) so users skip separate upstream sign-ins                                                    |
+
+## Architecture Shift: Stateful `/sse` to Stateless `/mcp`
+
+```mermaid
+flowchart LR
+    client["MCP Client"]
+    router["Worker fetch() entrypoint"]
+    stateless["Stateless lane: createMcpHandler<br/>(SDK v2 @modelcontextprotocol/server)"]
+    legacy["Temporary legacy lane: McpAgent / createLegacyMcpHandler<br/>(SDK v1 during drain only)"]
+
+    client -->|"Streamable HTTP /mcp"| router
+    router -->|"Regular / 2026-07-28 requests"| stateless
+    router -->|"isLegacyRequest() sessionful traffic"| legacy
+```
+
+Older remote MCP deployments typically relied on a Durable Object to keep protocol sessions, replay streams, and standalone GET streams alive. The stateless model constructs a fresh server per request and discards it when the response finishes. You avoid running a Durable Object purely for protocol state, and a single `/mcp` endpoint handles both `2026-07-28` clients and stateless `2025` Streamable HTTP clients.
+
+## Step 1: Fix `410 Gone` on Clients Still Pointing at `/sse`
+
+If any editor, agent, or script still points at an address like `https://docs.mcp.cloudflare.com/sse`:
+
+1. Change the path from `/sse` to `/mcp` (for example, `https://docs.mcp.cloudflare.com/mcp`).
+2. If the client forces SSE transport, switch it to Streamable HTTP or automatic transport detection.
+3. Re-authenticate any connection that originally signed in through `/sse`.
+
+Connections already using `/mcp` are unaffected. If you followed [Connect a Self-Hosted MCP Server to ChatGPT Web via Cloudflare MCP Portal](/en/posts/chatgpt-mcp-via-cloudflare-portal), verify that both the upstream server URL and the portal URL pasted into ChatGPT end in `/mcp`.
+
+## Step 2: Migrate a Self-Hosted Worker MCP Server to `createMcpHandler`
+
+### 1. Pin the Exact SDK v2 Package
+
+`@modelcontextprotocol/server` is an optional peer dependency of `agents`, so package managers will not install it automatically. Pin the exact version matched to your Agents SDK release (`2.3.1` in Cloudflare's docs):
+
+```bash
+pnpm add agents @modelcontextprotocol/server@2.3.1 zod
+```
+
+### 2. Move Registration Into a Factory Function
+
+```ts
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
+
+function createServer() {
+  const server = new McpServer({
+    name: "example-server",
+    version: "1.0.0",
+  });
+
+  server.registerTool(
+    "hello",
+    {
+      description: "Return a greeting",
+      inputSchema: { name: z.string().optional() },
+    },
+    async ({ name }) => ({
+      content: [{ type: "text", text: `Hello, ${name ?? "World"}!` }],
+    }),
+  );
+
+  return server;
+}
+
+export default {
+  fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    return createMcpHandler(createServer)(request, env, ctx);
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+Watch out for two easy mistakes during migration:
+
+- **Pass the factory function, not an instance**: SDK v1 called `createMcpHandler(createServer())`. SDK v2 takes `createMcpHandler(createServer)` so concurrent requests never share a connected server instance.
+- **Keep the Worker object default export**: Do not simplify this to `export default createMcpHandler(createServer)`. Wrangler interprets function default exports as `WorkerEntrypoint` classes.
+
+### 3. Update Client Helper Imports
+
+If a file only uses `RPCClientTransport`, `RPC_DO_PREFIX`, or `McpClientOptions`, import them from `agents/mcp/client` instead of `agents/mcp` to avoid pulling in the legacy `@modelcontextprotocol/sdk`.
+
+## Step 3: Decide Whether You Need a Temporary Dual-Lane Rollout
+
+The default `legacy: "stateless"` mode handles standard tools, resources, and prompts over the web-standard transport, with clear boundaries:
+
+- Every `POST` builds a fresh server and transport with no persistent MCP session ID.
+- HTTP `GET` and `DELETE` return `405`.
+- Server-initiated sampling, elicitation, and roots requests fail immediately.
+- Standalone streams, event replay, session deletion, and published experimental tasks are unavailable.
+
+Only keep a temporary legacy route if your server actively relies on those stateful features. Inside that legacy route, keep importing `McpServer` from `@modelcontextprotocol/sdk` (v1)—do **not** swap it to `@modelcontextprotocol/server`:
+
+```ts
+import { isLegacyRequest } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { MyMcpAgent } from "./legacy-server";
+import { createServer } from "./server";
+
+const stateless = createMcpHandler(createServer, {
+  route: "/mcp",
+  legacy: "reject",
+});
+const legacy = MyMcpAgent.serve("/mcp");
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    if (await isLegacyRequest(request)) {
+      return legacy.fetch(request, env, ctx);
+    }
+    return stateless(request, env, ctx);
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+Set `legacy: "reject"` on the stateless handler; otherwise its default compatibility path consumes legacy requests before they reach `legacy.fetch(...)`. Monitor the legacy lane, let existing sessions drain, and remove the legacy route plus any protocol-only Durable Object binding as a separate deployment step.
+
+## Step 4: Three Useful 2026 Additions Worth Enabling
+
+1. **Use `Minimal` consent on `https://mcp.cloudflare.com/mcp`**: With step-up authorization, your client requests only baseline scopes up front. When an agent invokes a tool that needs broader access, the server issues an `insufficient_scope` challenge so you can approve that scope on demand while keeping existing grants.
+2. **Adopt `Skills over MCP` and Workers Issues webhooks**: Compatible clients discover official Cloudflare skills via `skills/list` and read files from `skill://<name>/<path>`. After enabling Workers Issues with `Notifications Write` and `Workers Observability Write`, agents can subscribe to `cloudflare.alert.workers_observability_real_time_issue` instead of polling logs.
+3. **Keep internal MCP servers off the public internet**: Alongside patterns like [SSH Access Through Cloudflare Tunnel](/en/posts/cloudflare-tunnel-ssh-access), MCP server portals can enable `Route traffic through Cloudflare Gateway` to reach private hostnames and internal IPs. Note that OAuth authorization, token, and DCR endpoints must remain publicly reachable.
+
+## Rollout Checklist
+
+1. Audit client configs and docs for lingering `/sse` endpoints and switch them to `/mcp`.
+2. Classify each server by whether it depends on sessions, replay, pushed server-to-client requests, standalone streams, or HTTP `DELETE`.
+3. Test stateless clients (`server/discover`) and legacy Streamable HTTP clients (`initialize`) separately.
+4. Verify required headers survive every proxy/gateway, valid origins pass, and invalid origins return `403`.
+5. When upgrading `agents` clients from pre-`v0.20.0`, expect old HTTP session IDs without a negotiated protocol version to be discarded and reconnected; in-flight work bound to old remote sessions will not resume.
+
+## Verification
+
+This post is compiled from Cloudflare's official documentation and changelog as of December 20, 2026. Code examples follow the official migration guide; no production traffic benchmark or Durable Object migration rollout was executed in this repository.
+
+## References
+
+- [Cloudflare Changelog: Cloudflare MCP servers no longer serve /sse (2026-10-22)](https://developers.cloudflare.com/changelog/post/2026-10-22-cloudflare-mcp-servers-retire-sse/)
+- [Cloudflare Docs: Migrate to MCP SDK v2](https://developers.cloudflare.com/agents/model-context-protocol/guides/migrate-to-mcp-sdk-v2/)
+- [Cloudflare Docs: MCP Server (`createMcpHandler`)](https://developers.cloudflare.com/agents/model-context-protocol/apis/handler-api/)
+- [Cloudflare Docs: `McpAgent` (deprecated)](https://developers.cloudflare.com/agents/model-context-protocol/apis/agent-api/)
+- [Cloudflare Changelog: Cloudflare API MCP server supports step-up authorization (2026-10-19)](https://developers.cloudflare.com/changelog/post/2026-10-19-cloudflare-mcp-step-up/)
+- [Cloudflare Changelog: Workers Issues as MCP Events (2026-10-13)](https://developers.cloudflare.com/changelog/post/2026-10-13-cloudflare-mcp-events/)
+- [Cloudflare Changelog: Cloudflare API MCP server serves Cloudflare skills (2026-10-10)](https://developers.cloudflare.com/changelog/post/2026-10-10-cloudflare-mcp-skills/)
+- [Cloudflare Changelog: Private MCP server support for MCP server portals (2026-09-22)](https://developers.cloudflare.com/changelog/post/2026-09-22-private-mcp-servers/)
+- [Cloudflare Changelog: MCP server portals support Enterprise-Managed Authorization (2026-12-18)](https://developers.cloudflare.com/changelog/post/2026-12-18-mcp-portals-ema/)
+- Related post: [Connect a Self-Hosted MCP Server to ChatGPT Web via Cloudflare MCP Portal](/en/posts/chatgpt-mcp-via-cloudflare-portal)
+- Related post: [SSH Access Through Cloudflare Tunnel Without Opening Port 22](/en/posts/cloudflare-tunnel-ssh-access)
