@@ -1,0 +1,160 @@
+---
+title: "How to Choose Google Antigravity Slash Commands by Workflow Stage"
+description: "Organize 12 core Google Antigravity slash commands into five workflow stages—planning, deep single-task execution, multi-agent teamwork, specialized tools, and memory management—with a quick reference table."
+published: "2026-12-20"
+locale: "en"
+tags:
+  - "AI"
+  - "Antigravity"
+draft: false
+pinned: false
+translationKey: "antigravity-slash-commands-by-workflow"
+---
+
+Remembering a dozen Google Antigravity slash commands alphabetically makes it easy to pick the wrong mode—letting the AI edit code before requirements are clear, or stuffing parallelizable work into a single long thread. The command set splits everyday coding modes into dedicated switches: planning, solving hard problems, grinding through long deterministic tasks, running parallel teams, calling specialized tools, and managing memory. Grouping them into five workflow stages makes it straightforward to pick the right command for the task size and current phase.
+
+## Problem Details
+
+When starting with Antigravity, users often know the slash commands exist but hesitate over which one fits the current step. Several pairs sit close enough to cause mix-ups:
+
+- Before writing code, when to use `/plan` versus `/grill-me`;
+- For tough engineering tasks, when to use `/boost` versus `/goal`;
+- For multi-agent work, when to use `/swarm` versus `/teamwork`;
+- For automation and extensions, how `/schedule`, `/automation`, and `/plugin` divide responsibilities;
+- As sessions grow, when to run `/learn` versus `/compact`.
+
+Reading each command description in isolation rarely shows where it sits in an end-to-end development workflow.
+
+## Investigation and Causes
+
+The confusion comes from looking at commands by name instead of by **workflow stage** and **task shape**. Antigravity separates these modes because different coding tasks place opposite demands on context size, concurrency, and human checkpoints:
+
+1. **Align first vs. execute autonomously**: When requirements are vague or multiple architectures exist, decisions must stay with the user before files change. Autonomous loops only work once acceptance criteria are unambiguous.
+2. **Deep and hard vs. wide and splittable**: A single subtle bug calls for multi-angle reasoning and cross-checking; a multi-module overhaul benefits from parallel workers so one context window does not overflow.
+3. **One-off tool runs vs. durable conventions**: Browser checks and scheduled jobs are execution tools, whereas coding conventions and lessons learned belong in persistent rules rather than ephemeral chat history.
+
+Mapping the commands along these three boundaries removes overlap across the five workflow stages.
+
+## Solution
+
+Choose the command that matches the current stage of work:
+
+### 1. Early Planning and Alignment: Lock the Direction Before Editing
+
+This stage aligns requirements and architecture without modifying application code.
+
+#### 1. `/plan` — Draft a Structured Plan Before Changing Code
+
+- **What it does**: Has the AI read the relevant code, map out the implementation, and present a structured plan covering modified files, execution steps, and verification methods. No code is edited until you approve.
+- **When to use it**:
+  - Changes span multiple files or modules and you want to sanity-check the approach first.
+  - Several implementation paths exist and you want to decide before the AI writes code in the wrong direction.
+
+#### 2. `/grill-me` — Interview-Style Requirement Alignment
+
+- **What it does**: Flips the conversation so the AI asks you targeted questions about edge cases, failure modes, interaction details, and technical trade-offs until design blind spots are resolved.
+- **When to use it**:
+  - You have a rough idea and want structured questioning to fill in missing details.
+  - You are starting a new module or complex feature and want risky branches settled before coding begins.
+
+### 2. Deep Single-Task Execution: Think Deeper or Run Until Done
+
+This stage fits tasks centered on one primary goal that do not need separate parallel workstreams.
+
+#### 3. `/boost` — Multi-Perspective Deep Problem Solving
+
+- **What it does**: Spawns background subagents (helper sessions launched by the main agent) to attack a hard problem from different angles, runs multiple rounds of tests and cross-verification, and returns a rigorously checked conclusion.
+- **When to use it**:
+  - The scope is clear, but the technical difficulty is high ("deep and hard" problems).
+  - Debugging intermittent concurrency issues, deadlocks, or elusive bugs, or tackling complex algorithm optimization and delicate core refactoring.
+
+#### 4. `/goal` — Autonomous Loop Until Target Criteria Pass
+
+- **What it does**: Sets a concrete end goal and lets the AI cycle through "edit -> verify -> fix" with minimal pauses for confirmation until the target is fully met.
+- **When to use it**:
+  - The target and acceptance checks are unambiguous, while the steps are tedious—such as clearing all type errors across a repo, getting every unit test green, or applying large-scale mechanical refactors.
+  - Deterministic tasks suited for long background or overnight runs.
+
+### 3. Multi-Agent Teamwork: Split Large Work and Run in Parallel
+
+When a task exceeds what one context window should hold or splits cleanly into independent tracks, switch to multi-agent coordination.
+
+#### 5. `/swarm` — Parallel Worker Swarm on a Shared Board
+
+- **What it does**: Turns the current chat into a coordinator that splits work into non-overlapping subtasks, launches independent AI workers (plus dedicated reviewers) in isolated copies of the codebase, and coordinates handoffs on a shared message board via `@name` mentions. You can talk to the coordinator anytime to add or remove workers, adjust direction, or switch a worker's model.
+- **When to use it**:
+  - Medium-to-large tasks that split naturally into parallel tracks ("wide and splittable" work).
+  - Refactoring independent modules concurrently, researching multiple parts of a codebase at once, or pairing parallel coders with real-time verification.
+
+#### 6. `/teamwork` — Full Autonomous Project Team Across Milestones
+
+- **What it does**: Spins up an autonomous AI project team. By default it starts with a requirement interview to lock boundaries and acceptance criteria (or pass `[skip-interview]` when your spec is already complete), breaks the work into milestones, and coordinates planning, implementation, and review roles over hours or days with stage-gate checks.
+- **When to use it**:
+  - Large, long-running engineering projects or deep research initiatives.
+  - Full-repo framework migrations, greenfield complex systems, or long simulations and formal proofs requiring sustained verification.
+
+### 4. Specialized Tools and Automation: Browser, Schedules, and Plugins
+
+These commands handle live UI interaction, timed triggers, and capability packaging across any phase.
+
+#### 7. `/browser` — Built-in Browser Automation
+
+- **What it does**: Invokes a dedicated browser subagent to open live pages, click, fill forms, scroll, capture screenshots, and inspect rendered DOM state.
+- **When to use it**:
+  - Visual and interactive verification after frontend changes.
+  - Testing multi-step web flows or inspecting content that only appears after client-side rendering.
+
+#### 8. `/schedule` and `/automation` — One-Off Timers and Recurring Jobs
+
+- **What they do**: Set one-time countdown timers or create recurring background jobs (for example, every morning or every Monday).
+- **When to use them**:
+  - Daily automated summaries of repository changes or log status.
+  - Periodic health checks, data cleanup, or status audits.
+
+#### 9. `/plugin` — Plugin Management and Packaging
+
+- **What it does**: Browse, install, enable, or disable plugins, or package your own skills, rules, subagents, and tool configurations into a reusable plugin.
+- **When to use it**:
+  - Connecting external services or extending IDE side-pane capabilities.
+  - Bundling team engineering standards and workflows for one-click reuse across projects.
+
+### 5. Memory and Session Management: Keep Context Sharp
+
+Over long-running work, durable lessons need to leave the chat log while the active context window (the maximum text an AI session can hold at once) stays clean.
+
+#### 10. `/learn` — Persist Lessons into Long-Term Rules
+
+- **What it does**: Distills corrections, newly discovered pitfalls, or project-specific conventions from the current conversation into persistent rules or skills.
+- **When to use it**:
+  - Whenever you find yourself repeating a coding convention, directory rule, or tool usage tip; running `/learn` once makes future sessions follow it automatically.
+
+#### 11. `/compact` — Compress Long Conversation History
+
+- **What it does**: Condenses a long conversation into a structured summary, freeing context-window space while retaining key decisions and current progress.
+- **When to use it**:
+  - A session is nearing its context limit and slowing down, yet the current task is unfinished and you want to continue in the same thread without carrying the full history.
+
+### Quick Reference Table
+
+| Situation                                          | Command       | Core Role                                                          |
+| -------------------------------------------------- | ------------- | ------------------------------------------------------------------ |
+| Rough idea with unclear edge cases                 | `/grill-me`   | AI interviews you to clarify boundaries and trade-offs             |
+| Large change needing review before edits           | `/plan`       | Drafts a structured implementation plan for approval first         |
+| Single hard bug or complex refactor                | `/boost`      | Multi-angle deep reasoning with cross-verified testing             |
+| Clear end goal with tedious steps                  | `/goal`       | Loops edit-verify-fix autonomously until criteria pass             |
+| Work splits cleanly into parallel tracks           | `/swarm`      | Coordinator manages parallel workers and reviewers on a board      |
+| Long-running project or research across milestones | `/teamwork`   | Interviews for specs, then runs an autonomous multi-role team      |
+| Need live UI clicks, forms, or visual checks       | `/browser`    | Drives a real browser subagent for interaction and verification    |
+| Need a one-time timer or cron background task      | `/schedule`   | Schedules countdown timers or cron-based background jobs           |
+| Want guided setup or debugging for recurring jobs  | `/automation` | Walks through designing, verifying, and fixing scheduled tasks     |
+| Need to install or package reusable extensions     | `/plugin`     | Manages or bundles plugins, skills, rules, and subagents           |
+| Just corrected the AI and want it remembered       | `/learn`      | Saves lessons or project rules to persist across future sessions   |
+| Long chat is running out of context space          | `/compact`    | Summarizes history to free context capacity while keeping progress |
+
+## Verification
+
+This taxonomy and command mapping are compiled from Google Antigravity's core slash-command definitions across planning, single-task execution, multi-agent coordination, specialized tools, and memory management. The scenarios serve as a mental model for command selection and do not include comparative runtime, token-cost, or pass-rate benchmarks on specific repositories.
+
+## References
+
+- Google Antigravity built-in slash command and workflow documentation
