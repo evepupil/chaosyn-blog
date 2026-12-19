@@ -1,0 +1,285 @@
+---
+title: "Connect a Self-Hosted MCP Server to ChatGPT Web via Cloudflare MCP Portal"
+description: "Step-by-step guide to exposing a self-hosted Streamable HTTP MCP server to ChatGPT Web behind Cloudflare Access, MCP Portal, and Managed OAuth without sharing upstream tokens with ChatGPT."
+published: "2026-07-26"
+locale: "en"
+tags:
+  - "Cloudflare"
+  - "AI"
+draft: false
+pinned: false
+translationKey: "chatgpt-mcp-via-cloudflare-portal"
+---
+
+I recently worked out how to connect a self-hosted MCP server to ChatGPT Web without handing over upstream credentials directly to the client. Putting Cloudflare MCP Portal in front of the server keeps authentication cleanly split into two layers.
+
+## Final Architecture
+
+```mermaid
+flowchart LR
+    chatgpt["ChatGPT Web"]
+    portal["Cloudflare MCP Portal<br/><https://ai.example.com/mcp>"]
+    server["Cloudflare MCP Server config"]
+    upstream["Self-hosted MCP Server<br/><https://memory.example.com/mcp>"]
+
+    chatgpt -->|"Managed OAuth + Access policy"| portal
+    portal -->|"Server Access policy"| server
+    server -->|"Bearer / Custom Headers / OAuth"| upstream
+```
+
+This chain separates authentication into two independent hops:
+
+| Hop                          | Purpose                                                                   | Common Method                             |
+| ---------------------------- | ------------------------------------------------------------------------- | ----------------------------------------- |
+| ChatGPT → MCP Portal         | Controls which users can connect to the portal and which servers they see | Cloudflare Access Managed OAuth           |
+| MCP Portal → Self-hosted MCP | Authenticates Cloudflare to the upstream MCP server                       | Bearer, Custom Headers, or upstream OAuth |
+
+ChatGPT only needs the Portal URL. The upstream MCP URL and bearer token stay inside Cloudflare's configuration and are never pasted into ChatGPT.
+
+## Prerequisites
+
+Prepare the following before starting:
+
+- A domain already onboarded to Cloudflare.
+- A Cloudflare Zero Trust organization.
+- At least one configured identity provider.
+- A public HTTPS MCP endpoint, such as `https://memory.example.com/mcp`.
+- A ChatGPT account or workspace that allows Developer mode and custom MCP connections.
+
+Your self-hosted MCP server should meet these requirements:
+
+- Exposes a remote HTTP transport, preferably Streamable HTTP.
+- Handles MCP `initialize`.
+- Returns tools with complete names, descriptions, and JSON schemas from `tools/list`.
+- Protects private data with Bearer, OAuth, or another valid auth mechanism.
+- Uses a valid HTTPS certificate.
+
+Cloudflare MCP Portal only accepts remote HTTP MCP servers. Stdio-only servers must be deployed behind a remote HTTP endpoint first.
+
+## Step 1: Verify Your Self-Hosted MCP Server First
+
+Start MCP Inspector locally:
+
+```powershell
+npx @modelcontextprotocol/inspector@latest
+```
+
+Select `Streamable HTTP` in Inspector and enter your endpoint:
+
+```plain text
+https://memory.example.com/mcp
+```
+
+If the upstream server expects a bearer token, add the header:
+
+```plain text
+Authorization: Bearer <UPSTREAM_MCP_TOKEN>
+```
+
+Check at least these five items:
+
+1. `initialize` succeeds.
+2. `tools/list` returns the expected tools.
+3. Each tool runs cleanly with representative arguments.
+4. Empty results and invalid arguments return clear errors.
+5. Unauthenticated requests cannot read private data.
+
+If Inspector fails to connect, fix the transport, schema, or auth issue before moving on to Cloudflare.
+
+## Step 2: Create a Reusable Access Allow Policy
+
+In the Cloudflare Dashboard, open:
+
+```plain text
+Zero Trust → Access controls → Policies
+```
+
+Create a reusable `Allow` policy. For personal setups you can restrict by email address; for teams, restrict by identity provider group.
+
+Later you will attach this policy to two places:
+
+1. The MCP Portal Access application.
+2. Each MCP Server Access application attached to the portal.
+
+If the same users access both the portal and the server, reuse the same Allow policy.
+
+![Cloudflare Zero Trust reusable Access Allow policy](/images/notion/chatgpt-mcp-3a94342e/image-1.png)
+
+## Step 3: Add the Self-Hosted MCP Server in AI Controls
+
+Open:
+
+```plain text
+Zero Trust
+→ Access controls
+→ AI controls
+→ MCP servers
+→ Add an MCP server
+```
+
+Fill in:
+
+- `Name`: for example `cloudmind`.
+- `Server ID`: optional, use a stable lowercase identifier.
+- `HTTP URL`: the full endpoint URL, such as `https://memory.example.com/mcp`.
+
+Pick the authentication method that matches your upstream server:
+
+- None: only for genuinely public MCP servers.
+- OAuth: when the upstream server already implements a supported OAuth flow.
+- Custom Headers: for bearer tokens, API keys, or other static headers.
+
+Bearer header example:
+
+```plain text
+Header name: Authorization
+Header value: Bearer <UPSTREAM_MCP_TOKEN>
+```
+
+Attach the Allow policy created in Step 2, then select `Save and connect server`. Cloudflare connects to the upstream server and reads its tools, prompts, and resources.
+
+Wait until the server status shows `Ready` before continuing. Handle these states first if they appear:
+
+- `Waiting`: Cloudflare is still connecting or syncing with the upstream server.
+- `Error`: URL, authentication, protocol, or upstream response error.
+- `Sync Required`: upstream capabilities or admin credentials need a resync.
+
+![MCP server status in Cloudflare AI Controls](/images/notion/chatgpt-mcp-3a94342e/image-2.png)
+
+## Step 4: Create an MCP Portal
+
+Open:
+
+```plain text
+Zero Trust
+→ Access controls
+→ AI controls
+→ Add MCP server portal
+```
+
+![Creating an MCP server portal in Cloudflare Dashboard](/images/notion/chatgpt-mcp-3a94342e/image-3.png)
+
+Configure:
+
+- Portal name: for example `cloudmind`.
+- Custom domain: for example `ai.example.com`.
+- MCP servers: pick the server you just added.
+- Tools and prompts: exposed by default, or toggle off anything you want hidden from clients.
+- Access policy: attach the same Allow policy.
+
+When the upstream server uses OAuth, you can configure `Require user auth`:
+
+- On: each user authenticates with their own upstream OAuth identity.
+- Off: the portal uses the admin credentials saved when the server was registered.
+
+For Bearer and Custom Headers setups, Cloudflare uses the saved static credentials against the upstream server, so `Require user auth` mainly applies to OAuth-backed upstreams.
+
+The resulting MCP endpoint is:
+
+```plain text
+https://ai.example.com/mcp
+```
+
+Dashboard creation usually adds the DNS record automatically. When creating the portal through the API or Terraform, add a proxied CNAME manually:
+
+```plain text
+ai.example.com → gateway.agents.cloudflare.com
+```
+
+## Step 5: Verify Both Access Applications
+
+Open:
+
+```plain text
+Zero Trust → Access controls → Applications
+```
+
+Cloudflare creates two application types:
+
+| Application Type | What It Controls                                         |
+| ---------------- | -------------------------------------------------------- |
+| `mcp_portal`     | Who can connect to the portal URL                        |
+| `mcp`            | Who can see and use a given MCP server inside the portal |
+
+Confirm that both the portal and each server have an Allow policy attached, and that the user signing in from ChatGPT matches both policies.
+
+If the portal has a policy while the server does not, users see this message after signing in:
+
+```plain text
+No allowed servers available, check your Zero trust policies
+```
+
+That error means portal authentication succeeded, while the current user has no permitted upstream MCP servers.
+
+## Step 6: Add the Portal in ChatGPT Web
+
+In ChatGPT:
+
+1. Open `Settings`.
+2. Go to `Security and login`.
+3. Enable `Developer mode`.
+4. Open `Settings → Plugins` (some accounts label this `Apps` or `Connectors`).
+5. Click `+` to create a custom connection.
+6. Enter a name and a short description.
+7. Set MCP URL to the portal endpoint: `https://ai.example.com/mcp`.
+8. Create the connection and complete Cloudflare Access login in the browser.
+9. Verify the discovered tool list in ChatGPT.
+10. Start a new chat and enable the connection from the tools menu.
+
+Availability of Developer mode depends on your ChatGPT plan and workspace policy. Team workspaces may also require an admin to allow custom connections.
+
+![ChatGPT Developer mode and custom MCP connection form](/images/notion/chatgpt-mcp-3a94342e/image-4.png)
+
+![Verified custom MCP tool list in ChatGPT Web](/images/notion/chatgpt-mcp-3a94342e/image-5.png)
+
+## Troubleshooting
+
+### `No allowed servers available`
+
+Check:
+
+- The portal Access application has an Allow policy.
+- Each MCP server Access application has an Allow policy.
+- The current user matches both policies.
+- The upstream server status is still `Ready`.
+
+### Server Stuck in `Waiting` or `Error`
+
+Check:
+
+- The MCP URL includes the right `/mcp` path.
+- The upstream server supports Streamable HTTP.
+- Bearer or Custom Headers values are valid.
+- `initialize` and `tools/list` pass in MCP Inspector.
+- The upstream server does not block proxy traffic from Cloudflare.
+
+### Portal Does Not Trigger Login
+
+Check:
+
+- An Allow policy is attached to the portal.
+- Managed OAuth is enabled.
+- No Worker route, Page Rule, or custom hostname conflicts with the portal domain.
+- The URL entered in ChatGPT ends with `/mcp`.
+
+## Security Boundaries
+
+- Do not paste upstream bearer tokens into ChatGPT or public screenshots.
+- Never write tokens into Git, chat memories, tool responses, or error payloads.
+- Store static credentials in Cloudflare MCP Server Custom Headers whenever possible.
+- Rotate upstream credentials regularly and resync the server afterward.
+- Server Access policies only govern access through the portal. Keep Bearer, OAuth, or equivalent auth enabled on the direct upstream MCP URL.
+- Enforce permission checks inside write tools on the MCP server itself instead of relying only on client prompts.
+
+## Official References
+
+- [Cloudflare MCP server portals](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/mcp-portals/)
+- [Cloudflare Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)
+- [Cloudflare Secure MCP servers](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/)
+- [OpenAI Connect and test your plugin](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+- [OpenAI Build an MCP server](https://developers.openai.com/plugins/build/mcp-server)
+- [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector)
+
+## Related Reading
+
+- [Cloudflare MCP /sse Retirement and Stateless Migration Guide (2026)](/en/posts/cloudflare-mcp-sse-retirement-and-stateless-migration)

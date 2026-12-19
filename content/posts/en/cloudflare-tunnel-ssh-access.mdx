@@ -1,0 +1,97 @@
+---
+title: "SSH Access Through Cloudflare Tunnel Without Opening Port 22"
+description: "Expose a home computer or private server over SSH using outbound-only cloudflared Tunnel connections, optional Cloudflare Access MFA policies, and OpenSSH ProxyCommand—no open router port 22 or exposed origin IP."
+published: "2026-08-15"
+locale: "en"
+tags:
+  - "Cloudflare"
+draft: false
+pinned: false
+translationKey: "cloudflare-tunnel-ssh-access"
+---
+
+A home machine or private server with no public IP works fine over SSH on the LAN, then hits dynamic IPs, NAT, and router port forwarding the moment you leave home. Cloudflare Tunnel reverses the connection direction cleanly: `cloudflared` on the server dials out to Cloudflare, and after identity verification your SSH client rides that tunnel straight to `localhost:22`.
+
+**The server only needs outbound internet access. Your router never opens TCP 22, and the origin IP is not exposed by the SSH hostname.**
+
+![Cloudflare Tunnel SSH connection diagram](/images/notion/cloudflare-tunnel-ssh-3bd4342e/image-1.png)
+
+This guide uses the client-side `cloudflared` approach, which works well for personal maintenance, ad-hoc logins, and short commands. Cloudflare documents that this path wraps SSH inside WebSocket traffic; for long-lived VS Code Remote SSH sessions or heavy continuous file transfers, prefer WARP/Client-to-Tunnel or Access for Infrastructure.
+
+## 1. Confirm Port 22 Works Locally First
+
+Tunnel only transports traffic; it cannot install or fix SSH on the host. Verify that `sshd` is running on the server and local login already succeeds.
+
+Set up SSH key authentication and test it before proceeding. On cloud VMs, keep a serial/web console or recovery channel open so firewall changes cannot lock you out.
+
+## 2. Create an Outbound Tunnel from the Server
+
+In the Cloudflare Dashboard, open `Networking → Tunnels` and create a `cloudflared` tunnel.
+
+![Creating a remotely managed Cloudflare Tunnel](/images/notion/cloudflare-tunnel-ssh-3bd4342e/image-2.png)
+
+Select the server operating system and run the generated installation command in an administrator terminal on the host. For remotely managed tunnels, it looks like:
+
+```plain text
+# Linux
+sudo cloudflared service install <TUNNEL_TOKEN>
+
+# Windows Administrator terminal
+cloudflared.exe service install <TUNNEL_TOKEN>
+```
+
+**Treat the tunnel token like a root credential. Never commit it to Git or paste it into docs, screenshots, or chats.** If it leaks, rotate it in the Cloudflare Dashboard right away.
+
+Once the tunnel status changes to `Active`, open its `Routes` tab and choose `Add route → Published application`:
+
+- Hostname: `ssh.example.com` (the hostname you want to use)
+- Service: `SSH`
+- Address: `localhost:22`
+
+If `cloudflared` runs on a different box than `sshd`, point the address to the SSH host on your LAN, such as `192.168.1.20:22`. Saving the route automatically points that hostname to your tunnel.
+
+## 3. Keep Access Policies and SSH Keys as Separate Gates (Optional)
+
+After publishing the SSH route, create a `Self-hosted and private` application under `Zero Trust → Access controls → Applications` for the exact same hostname `ssh.example.com`. Add an Allow policy restricted to your own account or identity group, and require MFA if your identity provider supports it.
+
+**Cloudflare Access and SSH authentication are two independent checks.** Access decides whether a connection may reach the server; `sshd` still validates the OS username and SSH key. Access alone does not replace SSH keys, and SSH keys alone skip identity verification at the Cloudflare edge.
+
+Only after verifying tunnel login (and keeping a recovery path ready) should you remove port forwarding on your router or close public inbound TCP 22 in your cloud security group. When `cloudflared` and `sshd` share the same host, you can bind or restrict port 22 to loopback or trusted LAN subnets.
+
+## 4. Connect from Your Client with `ProxyCommand`
+
+Install `cloudflared` on your client machine and verify it is on your `PATH`:
+
+```plain text
+cloudflared --version
+```
+
+Edit your SSH config file (`C:\Users\<username>\.ssh\config` for Windows OpenSSH, `~/.ssh/config` on Linux and macOS):
+
+```plain text
+Host home-ssh
+  HostName ssh.example.com
+  User ubuntu
+  ProxyCommand cloudflared access ssh --hostname %h
+  IdentityFile ~/.ssh/id_ed25519
+  IdentitiesOnly yes
+```
+
+Run `ssh home-ssh`. If you configured Access, the first connection opens a browser window for sign-in, then hands off to normal SSH key verification in the terminal. If Windows cannot locate `cloudflared`, find its full path with `where.exe cloudflared` and use that path inside `ProxyCommand`.
+
+When troubleshooting, walk the chain in order:
+
+1. Is the tunnel `Active` in the Dashboard?
+2. Can the server reach port `22` locally?
+3. Do the tunnel route hostname and Access application hostname match character for character?
+4. Can the client find and run `cloudflared`?
+5. Run `ssh -vvv home-ssh` to see whether the failure happens in `ProxyCommand`, Access login, or the SSH handshake.
+
+**If you need multi-hour persistent sessions, frequent VS Code Remote SSH work, or large file transfers, move to WARP/Client-to-Tunnel or Access for Infrastructure.** For everyday personal administration, the `ProxyCommand` setup is lightweight and keeps your native `ssh` workflow intact.
+
+## References
+
+- [Cloudflare: Connect to SSH with client-side cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/use-cases/ssh/ssh-cloudflared-authentication/)
+- [Cloudflare: Create a remotely-managed tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
+- [Cloudflare: Tunnel supported protocols](https://developers.cloudflare.com/tunnel/routing/)
+- [Cloudflare: Add a self-hosted application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/)
