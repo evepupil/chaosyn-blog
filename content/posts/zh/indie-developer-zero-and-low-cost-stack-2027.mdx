@@ -1,0 +1,114 @@
+---
+title: "2027 独立开发者 0 成本与低成本技术栈：把每层账单和免费天花板算清楚"
+description: "按 2026 年 12 月最新官方定价（含 2027 年 1 月 R2 调价、2026 年 11 月 .com 调价、D1 强制限额），从域名到收款拆解 10 层独立开发技术栈，并算清 0 美元验证档、5.93 美元上线档与进阶触发线。"
+published: "2026-12-21"
+locale: "zh-CN"
+tags:
+  - "独立开发"
+  - "Cloudflare"
+  - "serverless"
+draft: false
+pinned: false
+translationKey: "indie-developer-zero-and-low-cost-stack-2027"
+---
+
+很多“独立开发者零成本教程”停留在两三年前，照着搭完才发现踩了新规：Vercel 免费版禁止商用、Supabase 免费库 7 天不活跃会自动暂停、`.com` 刚涨了批发价、Cloudflare R2 从 2027 年 1 月 1 日起上调标准存储单价、D1 免费版也已从 2026 年 9 月起对超额查询直接报错。
+
+这篇文章按 **2026 年 12 月 21 日** 核对过的官方公开定价，把一个能真实上线收钱的产品拆成 **10 层技术栈**，分别算出 **0 成本验证档**、**低成本上线档** 和 **撞天花板后的升级账单**，方便你直接抄作业。
+
+## 一、先看总账：三档配置每月花多少钱
+
+| 档位                                  | 适合阶段                                            | 固定月账单                                                     | 折合年账单                 | 主要边界                                                   |
+| ------------------------------------- | --------------------------------------------------- | -------------------------------------------------------------- | -------------------------- | ---------------------------------------------------------- |
+| **0 成本验证档**                      | 还没收钱、先验证需求和写 Demo                       | **0 美元/月**（用子域名）或 **约 0.93 美元/月**（自购 `.com`） | 0 美元或 **11.17 美元/年** | 受日限额限制（如 D1 免费版超限报错、Resend 日发 100 封）   |
+| **低成本上线档（全 Serverless）**     | 已有真实用户或准备接付费收款                        | **5.93 美元/月**（`.com` + Workers Paid）                      | **71.17 美元/年**          | 适合绝大多数中小型 Web / SaaS / API 工具，几乎不怕流量突刺 |
+| **低成本全能档（Serverless + 小机）** | 需要常驻进程、Python/FFmpeg、浏览器自动化或自建服务 | **约 12–13 美元/月**（再加一台 Hetzner `CX23`）                | 约 145–155 美元/年         | 多了 2 核 4 GB 常规 Linux 机，需自己维护系统更新与备份     |
+
+> 表里所有月账单均为**固定底座费用**。真正接到订单后的支付手续费（Stripe / Creem / Paddle / Lemon Squeezy）和超出免费额度的 AI 调用费属于按量变动成本，下文单独算清。
+
+## 二、10 层技术栈逐项算账（截至 2026 年 12 月 21 日）
+
+| 层级                    | 首选（0 成本 / 低成本）                          | 免费额度或入门价                                                                                                                                                                                  | 2026–2027 关键变化与避坑                                                                                                                                                     |
+| ----------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. 域名**             | Cloudflare Registrar（备选 Spaceship / Porkbun） | `.com` **11.17 美元/年**（约 0.93 美元/月）                                                                                                                                                       | 2026 年 11 月 1 日起 Verisign 上调批发价至 10.97 美元，加 0.20 美元 ICANN 费后为 11.17 美元；详细比价看 [域名去哪买便宜](/posts/where-to-buy-cheap-domains-price-comparison) |
+| **2. 前端托管与接口**   | Cloudflare Pages / Workers                       | 免费版：静态资源**不限流量免费**；动态请求 10 万次/天、10 ms CPU。Workers Paid：**5 美元/月**（含 1,000 万次请求 + 3,000 万 CPU 毫秒）                                                            | **别误用 Vercel Hobby 跑商用项目**：Vercel 免费版仅限个人非商用，商用需要 Pro **20 美元/月**                                                                                 |
+| **3. 关系型数据库**     | Cloudflare D1 / Neon / Turso                     | D1 免费：5 GB、500 万读行/天、10 万写行/天（Paid 含 250 亿读行/月、5,000 万写行/月、5 GB）；Neon 免费：100 个项目、每库 1 GB、100 CU-小时/月；Turso 免费：100 个库、5 GB、5 亿读行/月             | **D1 免费版已从 2026-09-01 起硬性拦截超额查询**（报错等到 UTC 零点重置）；Supabase 免费版 **7 天无活动会自动暂停**                                                           |
+| **4. 对象存储**         | Cloudflare R2                                    | 每月免费 **10 GB** 存储 + 100 万次 A 类写入 + 1,000 万次 B 类读取，**出站流量免费**                                                                                                               | 需绑卡开通订阅。**2027-01-01 起 R2 标准存储单价从 0.015 涨至 0.0185 美元/GB·月**（老订阅保留旧价至 2027-03-15）；100 GB 月费也仅 `(100-10)×0.0185 = 1.67 美元`               |
+| **5. 缓存与限流**       | Workers KV / Upstash Redis                       | KV 免费：1 GB、10 万读/天、1,000 写/天（Paid 含 1,000 万读/月、100 万写/月）；Upstash 免费：250 MB、50 万命令/月、10 GB 流量                                                                      | KV 按“每个 key”计读写，高频写场景别乱塞 KV，优先考虑 D1 或 Upstash                                                                                                           |
+| **6. 用户登录鉴权**     | Better Auth（自建开源）或 Clerk                  | Better Auth：**0 美元**（直接跑在自己库里）；Clerk 免费：每个应用 **5 万月留存用户（MRU）**                                                                                                       | MRU 只算注册 24 小时后又回来的用户；超限后 Clerk Pro 为 25 美元/月起步（年付 20 美元/月）并加收 0.02 美元/MRU                                                                |
+| **7. 事务邮件**         | Resend / Brevo                                   | Resend 免费：**3,000 封/月**、上限 100 封/天（3 个域名）；Brevo 免费：**300 封/天**                                                                                                               | 注册验证邮件早期完全够用；超过 3,000 封/月或日发过百，Resend Pro 起步 **20 美元/月**（含 5 万封）                                                                            |
+| **8. 统计与评论**       | Cloudflare Web Analytics + Umami Cloud + Giscus  | CF 统计：**免费**；Umami Hobby：**1 站点、10 万事件/月、保留 6 个月免费**；Giscus（依托 GitHub Discussions）：**免费**                                                                            | Umami Cloud 免费档不含 API，要 API 或多站点升级 Pro 20 美元/月；已有小服务器也可以直接自建开源 Umami（MIT 协议）                                                             |
+| **9. 监控与 CI/CD**     | Sentry Developer + GitHub Actions                | Sentry 免费：1 用户、**5,000 条错误/月**、50 次会话回放；GitHub Actions：公开仓库不限免费，私有仓库 Free 档含 **12 美元/月算力额度**（约 2,000 分钟 Linux / 1,200 分钟 Windows / 193 分钟 macOS） | Sentry 免费档不支持超额按量付费，撞顶后当月新报错会直接丢弃                                                                                                                  |
+| **10. AI 接口（按需）** | Workers AI / Gemini API 免费层 / DeepSeek API    | Workers AI 每天免费 **10,000 neurons**（约值 0.11 美元/天）；Gemini Flash 系列在 AI Studio 有免绑卡免费额度；DeepSeek Flash 错峰输入 0.15 美元、输出 0.60 美元/百万 Token                         | 错峰价和免费层都带速率或时段限制，正式面向用户记得先算成本并加限流；Workers AI 额度换算见 [Cloudflare Workers AI 免费额度值多少钱？](/posts/cloudflare-workers-ai-3594342e)  |
+
+此外，只要你的产品需要后台保护、内网穿透或团队成员进后台，Cloudflare **Zero Trust Free 档免费包含最多 50 个用户**，个人开发者和小团队基本花不到这一分钱。
+
+## 三、两个容易被忽略但很重要的钱坑
+
+### 1. 收款不是免费——算一笔 1,000 美元流水的账
+
+Stripe、Creem、Paddle、Lemon Squeezy 都没有固定月租，但每成交一单都在抽成。假设你卖 100 单 **10 美元** 的数字产品或订阅（毛收入 **1,000 美元**，下面统一按税前 10 美元粗算，方便横向比较）：
+
+| 收款平台          | 角色            | 基础费率             | 常见附加费                                                    | 100 单 × 10 美元手续费估算                                      | 税务合规                    |
+| ----------------- | --------------- | -------------------- | ------------------------------------------------------------- | --------------------------------------------------------------- | --------------------------- |
+| **Stripe 标准版** | 支付通道        | 2.9% + 0.30 美元     | 国际卡 +1.5%、换汇 +1%、订阅管理 +0.7%；托管税务 MoR 再 +3.5% | **59 美元**（仅算美国本地卡一次性收款）                         | 需自行申报全球 VAT / 销售税 |
+| **Creem**         | 名义商家（MoR） | **3.9% + 0.40 美元** | 常规国际卡与订阅不额外加价                                    | **79 美元**                                                     | 平台代管全球税务与拒付      |
+| **Paddle**        | 名义商家（MoR） | **5% + 0.50 美元**   | 含基础订阅与税务，汇款电汇/换汇另计                           | **100 美元**                                                    | 平台代管全球税务与拒付      |
+| **Lemon Squeezy** | 名义商家（MoR） | **5% + 0.50 美元**   | 国际卡 +1.5%、PayPal +1.5%、订阅 +0.5%（**叠加计算**）        | **120 美元**（按国际卡订阅 7% + 0.50 美元算；走 PayPal 会更高） | 平台代管全球税务与拒付      |
+
+个人开发者做全球收款时，MoR（名义商家，即法律上由平台代你把软件卖给用户、替你处理各国增值税）虽然多抽几个点，但能省掉注册海外主体和跨国报税的麻烦；注意看清 Lemon Squeezy 的叠加费率，Creem 目前费率明显更低，Paddle 则胜在老牌稳妥。
+
+> 实际计费时，MoR 费率通常按含税总价计算；且以上平台均需按各自规则审核业务地区与资质。
+
+### 2. 绑卡后先设花费上限，防被刷账单
+
+Workers Paid、R2、AI 接口一旦开启按量计费，最怕遇到爬虫死循环或被恶意狂刷。上线前顺手做三件事：
+
+1. 在 Cloudflare 控制台开启 **Workers spending limit（支出上限）** 与邮件账单告警。
+2. 所有 AI、发邮件、写入型公开接口都加限流和单次输入长度上限（例如本站 AI 搜索就在 D1 里做了单用户 + 全局双限流）。
+3. 如果想先用传统虚拟机跑 Docker 或定时爬虫，Hetzner Cloud 的入门款（旧 `CX22` 已下线，现为 **`CX23`**：2 vCPU / 4 GB 内存 / 40 GB NVMe / 20 TB 流量）月价 **5.99 欧元**（不含税，仅 IPv6 版 5.49 欧元），注意近年部分机房偶尔缺货。
+
+## 四、撞到哪条线，才需要开始加钱？
+
+按“先赚到钱、再按瓶颈升配”的顺序，不要提前为假想流量买单：
+
+1. **撞到 Workers 日 10 万请求、10 ms CPU，或 D1 免费版日查询报错** → 开 Workers Paid（**+5 美元/月**）。
+2. **日发邮件超 100 封或月超 3,000 封** → 换 Brevo（免费 300 封/天）或升 Resend Pro（**+20 美元/月**）。
+3. **非要用 Vercel 跑商用 Next.js** → 升 Vercel Pro（**+20 美元/月**）。
+4. **必须用托管 PostgreSQL 且不能接受免费库 7 天休眠** → 选 Neon Launch 按量计费（无固定底费），或升 Supabase Pro（**+25 美元/月**，含每日备份）。
+5. **需要 Umami API 或监控多个站、超 10 万事件/月** → 升 Umami Pro（**+20 美元/月**），或丢进你已有的 `CX23` 小机自建开源版。
+6. **R2 存储超过 10 GB** → 按超出部分付费即可，按 2027 年新价算，每多 100 GB 也只要 **1.85 美元/月**。
+
+## 五、一套真实在跑的参考样本
+
+站内两个正在运行中的开源项目都遵循了这套低成本思路：
+
+- 本博客 [chaosyn-blog](/posts/chaosyn-blog-system)：Next.js 静态导出 + Cloudflare Pages + Pages Functions + D1（限流）+ Giscus + Umami + Cloudflare Web Analytics，除了域名以外基本零固定服务器开销。
+- 独立开发者工作台 [DeverDesk](/posts/deverdesk-workbench)：支持纯浏览器本地版，也支持一键部署到用户自己的 Cloudflare 账号里，个人使用完全落在免费额度内。
+
+## 验证说明
+
+文中 Cloudflare Workers / Pages / D1 / R2 / KV / Zero Trust 额度与 2027 年 1 月 R2 调价信息均核对自截至 **2026 年 12 月 21 日** 的 Cloudflare 官方文档与 changelog；Vercel、Supabase、Neon、Turso、Upstash、Clerk、Resend、Brevo、Umami、Sentry、GitHub Actions、Hetzner 及支付平台费率均整理自当日公开资料。各家政策、汇率和税率可能继续调整，正式采购或接商用收款前请以对应官网定价页为准。
+
+## 参考资料
+
+- [Cloudflare Workers Pricing](https://developers.cloudflare.com/workers/platform/pricing/)
+- [Cloudflare D1 Pricing](https://developers.cloudflare.com/d1/platform/pricing/)
+- [Cloudflare R2 Pricing（含 2027-01-01 调价说明）](https://developers.cloudflare.com/r2/pricing/)
+- [Cloudflare Workers KV Pricing](https://developers.cloudflare.com/kv/platform/pricing/)
+- [Cloudflare Changelog: D1 enforces free tier daily query limits (2026-09-01)](https://developers.cloudflare.com/changelog/post/2026-09-01-d1-free-tier-limit-enforcement/)
+- [Vercel Pricing](https://vercel.com/pricing)
+- [Supabase Pricing](https://supabase.com/pricing)
+- [Neon Pricing](https://neon.com/pricing)
+- [Turso Pricing](https://turso.tech/pricing)
+- [Upstash Pricing](https://upstash.com/pricing)
+- [Clerk Pricing](https://clerk.com/pricing)
+- [Resend Pricing](https://resend.com/pricing)
+- [Brevo Pricing](https://www.brevo.com/pricing/)
+- [Sentry Pricing](https://sentry.io/pricing/)
+- [Stripe Pricing](https://stripe.com/pricing)
+- [Creem Pricing](https://www.creem.io/pricing)
+- 站内：[域名去哪买便宜：全平台比价网站汇总与 2026 年底各平台续费避坑指南](/posts/where-to-buy-cheap-domains-price-comparison)
+- 站内：[Cloudflare Workers AI 免费额度值多少钱？](/posts/cloudflare-workers-ai-3594342e)
+- 站内：[用 Next.js 重写自用博客，开源为 chaosyn-blog](/posts/chaosyn-blog-system)
+- 站内：[DeverDesk：独立开发者的开源工作台，任务、副业、收支和时间放在一处](/posts/deverdesk-workbench)
