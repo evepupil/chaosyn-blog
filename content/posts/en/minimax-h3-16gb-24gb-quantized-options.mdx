@@ -1,0 +1,94 @@
+---
+title: "Practical Options for Running Quantized MiniMax H3 on 16GB and 24GB GPUs"
+description: "Public-doc roundup (Dec 23, 2026) of MiniMax H3 quantization formats, text encoder offloading, ComfyUI low-VRAM settings, speedups, and license limits for 16GB and 24GB GPUs. No local benchmark included."
+published: "2026-12-23"
+locale: "en"
+tags:
+  - "AI"
+  - "ComfyUI"
+draft: false
+pinned: false
+translationKey: "minimax-h3-16gb-24gb-quantized-options"
+---
+
+Full BF16 weights for MiniMax H3 exceed 124GB (roughly 66GB for the diffusion transformer, 51.5GB for the `Qwen3-VL-32B` text encoder, and 6GB across the video and audio VAEs), which rules out consumer single-GPU setups. By late 2026, quantized checkpoints, lighter text encoders, dynamic offloading, and distilled Turbo LoRAs give 16GB and 24GB cards workable paths inside ComfyUI.
+
+Scope note: everything below is compiled from public documentation and community reports as of **December 23, 2026**, with **no hands-on benchmarks run on 16GB or 24GB hardware**. For measured timings and per-clip costs on a 32GB card, see [MiniMax H3 Speed and Cost on RTX 5090](/en/posts/minimax-h3-rtx-5090-speed-cost).
+
+## 1. Weight Sizes and Quantization Formats
+
+| Format                             | Transformer Size              | Trade-offs & Typical Fit                                                      |
+| ---------------------------------- | ----------------------------- | ----------------------------------------------------------------------------- |
+| **Full BF16**                      | ~66 GB (~124 GB total)        | Multi-GPU / enterprise VRAM only                                              |
+| **Native pruned INT8 / FP8**       | ~15–21 GB (~40–45 GB on disk) | Best match for ComfyUI's native dynamic VRAM offloading and overall stability |
+| **INT4 / NVFP4**                   | ~11–13 GB                     | Tightest footprint for 16GB GPUs and smaller margins                          |
+| **Community GGUF `Q2_K / Q3_K_M`** | ~12–15 GB                     | Most aggressive compression; fits 16GB with noticeable quality trade-offs     |
+| **Community GGUF `Q4_K_M / Q4_0`** | ~15–18 GB                     | Common balanced pick for 16GB cards                                           |
+| **Community GGUF `Q5_K_M / Q5_0`** | ~19–23 GB                     | Popular higher-quality pick for 24GB cards                                    |
+
+On native INT8/FP8 versus GGUF: ComfyUI's core team optimizes dynamic block offloading around native formats (INT8 and FP8), whereas GGUF requires `ComfyUI-GGUF` and bypasses parts of the native dynamic offloading pathway. **On 24GB cards, start with native pruned INT8; on tight 16GB cards, drop to INT4 or GGUF Q3/Q4 if needed.**
+
+## 2. Pairing Options for 16GB vs 24GB VRAM
+
+### 16GB Tier (e.g., RTX 4070 Ti Super, RTX 4080)
+
+A 16GB card cannot hold both the diffusion transformer and the 32B text encoder at once, so you rely on aggressive quantization plus system RAM offloading:
+
+- **Diffusion model**: INT4 / NVFP4, or community GGUF `Q3_K_M` / `Q4_K_M`.
+- **Text encoder**: INT4 / NVFP4 `Qwen3-VL-32B`, or community `ComfyUI-ClipProj` paired with a compact 4B model plus projection layer (shrinking text-encoder memory from ~15.7GB to ~5GB).
+- **System RAM**: **32GB is a tight minimum** (close browsers before queueing); **64GB is recommended** to avoid slow page-file swapping.
+
+### 24GB Tier (e.g., RTX 3090, RTX 4090)
+
+Eight extra gigabytes give you much more breathing room:
+
+- **Diffusion model**: native pruned `INT8` / `FP8`, or GGUF `Q5_K_M` / `Q5_0`.
+- **Text encoder**: `INT8` or `FP8` variant.
+- **Architecture tip**: on RTX 30/40 series cards, `INT8` matmul and attention paths frequently outperform `FP8` paths depending on driver and PyTorch builds.
+
+## 3. ComfyUI Layout and Low-VRAM Tuning
+
+Place the three component groups in separate folders:
+
+- Diffusion model → `ComfyUI/models/diffusion_models/`
+- Text encoder → `ComfyUI/models/text_encoders/`
+- Video and audio VAEs → `ComfyUI/models/vae/`
+
+If you hit out-of-memory spikes during sampling, tune these before quantizing further:
+
+1. **Lower activation chunk rows**: memory-optimization nodes often default to `4096`. Dropping this to `2048` or `1024` trims peak temporary VRAM without altering weight precision.
+2. **Generate near native 768p first**: keep the short edge around 768px (for example `768×1344`) on the base pass and upscale in latent space afterward. See [MiniMax H3 High-Resolution Upscaling](/en/posts/minimax-h3-high-resolution-upscaling) for the audio/video split workflow.
+3. **Update ComfyUI**: native layer-by-layer offloading and official H3 templates continue improving, so outdated builds waste avoidable VRAM.
+
+## 4. Common Speedups (and One Audio Catch)
+
+- **Turbo LoRA**: distills standard 20-step sampling down to **8 steps** (best quality/audio balance) or **4 steps** (fast drafts with softer details), typically 2×–3× faster. **Watch out for audio distortion** on low-step Turbo runs—use the dual-clock sampler fix covered in [Fixing MiniMax H3 Turbo Audio Distortion](/en/posts/minimax-h3-turbo-audio-dual-clock-sampler).
+- **SageAttention**: speeds up per-step attention math by roughly 30% without dropping sampling steps or visual quality.
+- **DWD-UltraFrame**: Relic Studios' adapter bypasses parts of the heavy native video VAE for faster high-res decoding, though reports note it pushes 16GB–32GB cards hard and ships under AGPL-3.0.
+
+## 5. License Restrictions Worth Checking First
+
+Before building a product around local weights, read the **MiniMax H3 Community License Agreement**. Four regions are explicitly listed as **Excluded Territories**:
+
+- **United States (US)**
+- **European Union (EU)**
+- **United Kingdom (UK)**
+- **South Korea**
+
+Running the open-weight checkpoints—or using their outputs—inside those territories falls outside the community license. Users in excluded regions need either MiniMax's **hosted API** or a separate commercial/enterprise license via MiniMax's license request form.
+
+Outside the excluded territories, commercial use is generally royalty-free up to **$20 million in annual revenue**, subject to attribution requirements ("MiniMax H3") and restrictions against training competing models on outputs.
+
+## Verification
+
+Weight sizes, quantization options, RAM guidance, speedup notes, and license terms reflect public documentation and community reports available on **December 23, 2026**. No local 16GB or 24GB hardware benchmark was run for this post; check the exact model card and full license text before production use.
+
+## References
+
+- [ComfyUI Wiki](https://comfyui-wiki.com/)
+- [Comfy.org](https://comfy.org/)
+- [MiniMax](https://www.minimax.io/)
+- Related post: [MiniMax H3 Speed and Cost on RTX 5090](/en/posts/minimax-h3-rtx-5090-speed-cost)
+- Related post: [Fixing MiniMax H3 Turbo Audio Distortion](/en/posts/minimax-h3-turbo-audio-dual-clock-sampler)
+- Related post: [MiniMax H3 High-Resolution Upscaling](/en/posts/minimax-h3-high-resolution-upscaling)
+- Related post: [Running ComfyUI and MiniMax H3 on ModelScope AMD GPU](/en/posts/modelscope-amd-comfyui-minimax-h3)
