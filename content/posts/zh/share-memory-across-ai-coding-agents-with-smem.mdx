@@ -1,0 +1,145 @@
+---
+title: "用 SMem 让所有 AI 编程 Agent 共享同一份记忆"
+description: "平时在 Claude Code、Codex CLI、Antigravity、Cursor 等工具间来回切，记住的规范和习惯总是各自为战。我开源了零依赖 Go 工具 SMem，用纯 Markdown 当唯一真相源，通过 MCP、钩子和技能让所有 Agent 共用一套记忆。"
+published: "2026-12-23"
+locale: "zh-CN"
+tags:
+  - "开源项目"
+  - "AI"
+  - "MCP"
+draft: false
+pinned: false
+translationKey: "share-memory-across-ai-coding-agents-with-smem"
+---
+
+平时写代码经常同时开好几个 AI 编程工具——比如 Claude Code 做重构、Codex CLI 跑批处理修复、Antigravity 看全局和开浏览器验收、Cursor 改细节。切着切着就会遇到一个烦人的问题：在这个工具里纠正过十遍的规范和习惯，切到下一个工具里全忘了，又得重新交代一遍。
+
+为了把各家的记忆彻底打通，我写了开源项目 **SMem**（MIT 协议），目前最新版本是 **v2.1.0**。
+
+- GitHub 仓库：[github.com/evepupil/SMem](https://github.com/evepupil/SMem)
+- 项目官网：[smem.chaosyn.com](https://smem.chaosyn.com)
+- 发布页下载：[GitHub Releases](https://github.com/evepupil/SMem/releases/latest)
+
+## 为什么选纯 Markdown，不搞向量数据库
+
+做跨工具记忆共享时，很多方案会先上一套 SQLite、向量库再加一个常驻后台服务。用起来很快就会觉得累：进程挂了不知道、索引和正文对不上、还容易把仓库目录弄脏。
+
+SMem 换了个极简做法：**直接沿用 Claude Code 原生验证过的纯 Markdown 格式当唯一真相源。** 没有数据库、没有 Embedding 服务、也没有常驻守护进程，全部打包成一个纯 Go 标准库编译出来的单一可执行文件（冷启动不到 5ms，支持 Windows、macOS、Linux）。
+
+每个记忆目录里只有两类文件：
+
+- `MEMORY.md`：自动维护的入口索引，硬控在 200 行 / 25KB 以内，避免塞爆上下文。
+- 主题 `.md` 文件：UTF-8 纯文本，带 3 个简单字段（`name`、`description`、`type`），人工随时能打开看、能直接改，也兼容普通手写 Markdown。
+
+记忆分两层：
+
+- **全局层（`global`）**：放在 `~/.smem/global/`，记跨项目的个人偏好与通用习惯，支持用 `smem sync` 接私有 Git 仓库多设备同步。
+- **项目层（`project`）**：默认放在 `~/.smem/projects/<仓库指纹>/`（按 Git `origin` 或主仓库路径算出来），默认**不往你的项目仓库里塞文件**，同一仓库开多个 Git Worktree 也会自动共用同一份记忆。需要跟团队共享时，再按需用 `smem share push/pull` 或 `--shared` 同步到仓库的 `.smem/memory/`。
+
+## 一行命令把本机所有工具和历史记忆接进来
+
+不需要装 Go 环境，直接用 `npx smem-cli` 就能跑（已发布 `2.1.0`，会自动拉取当前系统架构的原生二进制）：
+
+```sh
+# 全机扫描已有工具和历史记忆，列张汇总表回车一键接入
+npx smem-cli
+
+# 只想先看会改哪些配置，不写入磁盘
+npx smem-cli --dry-run
+
+# 全局安装长期使用
+npm install -g smem-cli
+smem init
+```
+
+如果你手头有几十个本地项目，而且过去已经在 Claude（含多账号）、Codex、Cursor、Cline 里存了不少记忆，`smem init` 会自动扫出这些历史记忆、反推对应的本地 Git 目录，汇总成清单让你一次性勾选导入。只想单独接入当前这一个仓库，也可以用 `smem setup`。
+
+第一次修改任何工具的配置前，SMem 会先把原文件备份到 `~/.smem/backups/`；以后不想用了，跑一句 `smem setup --remove` 就能把注入的配置干干净净撤掉，并且**保留你的全部记忆文件**。
+
+想直接下载预编译二进制或源码编译，去 [GitHub Releases](https://github.com/evepupil/SMem/releases/latest)（附带 `checksums.txt`）或 `go install ./cmd/smem` 就行。
+
+## 怎么让各家工具“真正记得读、记得写”
+
+光有一个存储目录还不够，有的客户端支持 MCP，有的支持生命周期钩子，有的只认规则文件。SMem 用三条通道一起兜底：
+
+```mermaid
+flowchart LR
+    subgraph Agents["AI 编程客户端"]
+        CC["Claude Code"]
+        CX["Codex CLI"]
+        AG["Antigravity / Cursor / Gemini CLI"]
+        OT["OpenCode / Copilot / Windsurf / Cline"]
+    end
+
+    subgraph Channels["三条接入通道"]
+        MCP["MCP 服务 (smem mcp)"]
+        HOOK["生命周期钩子 (smem hook)"]
+        RULE["规则 / SKILL.md / CLI"]
+    end
+
+    subgraph Store["纯 Markdown 存储"]
+        GL["~/.smem/global/"]
+        PL["~/.smem/projects/{repo-id}/"]
+    end
+
+    CC --> MCP
+    CX --> MCP
+    AG --> MCP
+    OT --> MCP
+    CC --> HOOK
+    CX --> HOOK
+    AG --> HOOK
+    OT --> RULE
+
+    MCP --> GL
+    MCP --> PL
+    HOOK --> GL
+    HOOK --> PL
+    RULE --> GL
+    RULE --> PL
+```
+
+1. **精简 MCP 服务（5 个工具）**：`memory_index`、`memory_read`、`memory_write`、`memory_delete`、`memory_search`，加上实时索引资源 `smem://index` 和四阶段整理指令 `dream`。
+2. **轻量生命周期钩子**：新开会话或上下文压缩恢复时自动把 `MEMORY.md` 索引和精简后的全局偏好（≤ 10 条且 ≤ 2KB）塞进首轮对话；你发消息时用确定性规则识别“记住 / 以后都…”或“忘掉 / 改成…”（自动忽略“这一次先…”这类临时要求），索引超限时顺手补搜相关条目。钩子不调 LLM，异常时直接放行，不会卡死对话。
+3. **规则与技能兜底**：自动维护 `AGENTS.md`、`GEMINI.md` 或开放标准 `SKILL.md`，没有钩子或 MCP 的工具也能照着用。
+
+### 当前内置适配的 9 个工具
+
+以下路径核对自仓库 `internal/adapters/setup.go`：
+
+| 工具                   | 标识          | MCP 注册                              | 钩子支持                                          | 规则 / Skill / 导入                                                                                                                                                        |
+| ---------------------- | ------------- | ------------------------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Code**        | `claude`      | `~/.claude.json`                      | `SessionStart`、`UserPromptSubmit`、`PostCompact` | 默认 `native` 模式直连 `autoMemoryDirectory` 保留原生记忆，同时支持 `--from claude` 导入                                                                                   |
+| **Codex CLI**          | `codex`       | `$CODEX_HOME/config.toml`             | `SessionStart`、`UserPromptSubmit`                | 维护 `AGENTS.md` 与 `SKILL.md`，支持 `--from codex`                                                                                                                        |
+| **Google Antigravity** | `antigravity` | `~/.gemini/config/mcp_config.json`    | `SessionStart`、`PreInvocation`                   | 安装 `~/.gemini/config/skills/smem/SKILL.md`（关于它的斜杠命令可以看 [按工作流阶段拆解 Google Antigravity 的核心斜杠命令](/posts/antigravity-slash-commands-by-workflow)） |
+| **Cursor**             | `cursor`      | `~/.cursor/mcp.json`                  | `sessionStart`、`beforeSubmitPrompt`              | 可配合 `--project-rules`                                                                                                                                                   |
+| **Gemini CLI**         | `gemini`      | `~/.gemini/settings.json`             | `BeforeAgent`                                     | 维护 `~/.gemini/GEMINI.md`                                                                                                                                                 |
+| **OpenCode**           | `opencode`    | `~/.config/opencode/opencode.json`    | —                                                 | 维护 `~/.config/opencode/AGENTS.md`                                                                                                                                        |
+| **GitHub Copilot**     | `copilot`     | `~/.copilot/mcp-config.json`          | —                                                 | `--project-rules` 写入 `.github/copilot-instructions.md`                                                                                                                   |
+| **Windsurf**           | `windsurf`    | `~/.codeium/windsurf/mcp_config.json` | —                                                 | 可配合 `--project-rules`                                                                                                                                                   |
+| **Cline / Roo Code**   | `cline`       | `<repo>/.roo/mcp.json`                | —                                                 | 支持 `--from cline` 导入 `memory-bank/`                                                                                                                                    |
+
+其他支持标准 stdio MCP 的工具（比如 Aider 等），手动配置一条 `command: "smem", args: ["mcp"]` 就能接进去。
+
+## 日常用起来是什么体验
+
+装完重启一下客户端，平时完全不用背命令，直接说人话就行：
+
+1. 在 Claude Code 里说：“记住，这个项目每次生产发版前必须由小周放行。” → 写进当前项目的记忆目录并更新 `MEMORY.md`。
+2. 切到 Codex CLI 或 Antigravity 开新对话 → 首轮自动拿到同一份索引和全局偏好；在这个仓库新开的 Git Worktree 里也直接可见。
+3. 后面流程变了，说：“忘掉之前小周放行那条，以后走 CI 自动审批。” → Agent 先读最新的文件校验码（`etag`），确认没人同时改过，再把旧正文替换成现行唯一版本或删掉。
+
+## 安全和并发没糊弄
+
+本地工具最怕两件事：一是 AI 不小心把密钥存进了记忆，二是两个工具同时写把文件写花。SMem 在底层做了几道硬护栏：
+
+- **11 类密钥拦截**：写入前确定性扫描私钥头、Anthropic / OpenAI Key、GitHub Token、AWS / Google / Stripe Key、JWT 以及带密码的数据库连接串，命中直接拒写（MCP 模式下无法绕过），同时自动剥离 `<private>...</private>` 片段。
+- **跨平台独占文件锁 + 校验码防覆盖**：Unix 用 `flock`，Windows 用 `LockFileEx`，配合临时文件 `fsync` 原子替换；更新或删除必须带读取时的 12 位 SHA-256 `etag`，防止旧对话把新修改覆盖掉。
+- **超限不静默丢条目**：`MEMORY.md` 超过 200 行或 25KB 时，会在末尾明确提示截断，并在提问钩子里对超限部分做全文补召回（内置纯 Go 中文二元切分 + 代码标识符分词检索）。
+
+## 相关链接
+
+- GitHub 仓库（源码、文档与 Issue）：[https://github.com/evepupil/SMem](https://github.com/evepupil/SMem)
+- 项目官网：[https://smem.chaosyn.com](https://smem.chaosyn.com)
+- 最新版下载（v2.1.0）：[https://github.com/evepupil/SMem/releases/latest](https://github.com/evepupil/SMem/releases/latest)
+- 站内：[按工作流阶段拆解 Google Antigravity 的核心斜杠命令](/posts/antigravity-slash-commands-by-workflow)

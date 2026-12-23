@@ -1,0 +1,143 @@
+---
+title: "Share One Markdown Memory Across All Your AI Coding Agents With SMem"
+description: "Switching between Claude Code, Codex CLI, Antigravity, and Cursor fragments everything you teach each tool. SMem is a zero-dependency Go CLI that shares one plain Markdown memory store through MCP, lifecycle hooks, and skills."
+published: "2026-12-23"
+locale: "en"
+tags:
+  - "Open Source"
+  - "AI"
+  - "MCP"
+draft: false
+pinned: false
+translationKey: "share-memory-across-ai-coding-agents-with-smem"
+---
+
+If you bounce between Claude Code for refactors, Codex CLI for batch fixes, Antigravity for multi-agent work and browser checks, and Cursor for quick edits, each tool remembers its own isolated rules. Corrections you repeat ten times in one assistant disappear the moment you switch to another.
+
+I built **SMem** (MIT licensed) to give all of them one shared memory folder. The latest release is **v2.1.0**.
+
+- GitHub repository: [github.com/evepupil/SMem](https://github.com/evepupil/SMem)
+- Website: [smem.chaosyn.com](https://smem.chaosyn.com)
+- Prebuilt binaries: [GitHub Releases](https://github.com/evepupil/SMem/releases/latest)
+
+## Why Plain Markdown Instead of a Vector Database
+
+Many cross-agent memory layers ask you to run SQLite, an embedding model, or a background daemon. Those extra pieces break silently, drift out of sync with the text you expect, and clutter repositories.
+
+SMem takes a simpler path: **use the battle-tested Claude Code Markdown memory format as the single source of truth.** There is no database, no vector store, and no background service—just a single zero-dependency Go binary (stdlib only, sub-5ms startup) running on Windows, macOS, and Linux.
+
+Each memory directory holds two kinds of files:
+
+- `MEMORY.md`: an auto-maintained index capped at 200 lines / 25KB so it never floods context windows.
+- Topic `.md` files: plain UTF-8 Markdown with three simple frontmatter fields (`name`, `description`, `type`). You can inspect or edit them in any editor, and plain hand-written Markdown works too.
+
+Storage stays cleanly split into two scopes:
+
+- **`global`**: `~/.smem/global/` for personal preferences shared across every project (syncable across machines with `smem sync` via a private Git repo).
+- **`project`**: `~/.smem/projects/<repo-id>/` by default (derived from Git `origin` or main worktree path), keeping your repository `git status` clean and sharing memory across Git worktrees automatically. When you want to share specific notes with a team, push or pull selectively with `smem share` or opt into `--shared` (`.smem/memory/`).
+
+## One Command to Wire Up Your Machine
+
+No Go toolchain is required. Run `npx smem-cli` (v2.1.0 ships prebuilt native binaries for Windows, macOS, and Linux via `@evepupil/smem-*` optional dependencies):
+
+```sh
+# Scan installed agents and existing memories, show a summary, and wire everything up
+npx smem-cli
+
+# Preview every planned config change without touching disk
+npx smem-cli --dry-run
+
+# Or install globally for daily CLI use
+npm install -g smem-cli
+smem init
+```
+
+If you already have dozens of repos and history across Claude (including multi-account setups), Codex, Cursor, or Cline, `smem init` detects existing memory folders, maps them back to local Git paths, and lets you import them in one pass. To configure just the current repo, use `smem setup`.
+
+Before modifying any agent config for the first time, SMem backs up the original under `~/.smem/backups/`. Running `smem setup --remove` cleans up every injected block while **keeping all of your memory files intact**.
+
+You can also grab prebuilt archives (with `checksums.txt`) from [GitHub Releases](https://github.com/evepupil/SMem/releases/latest) or run `go install ./cmd/smem`.
+
+## Three Channels So Every Tool Reads and Writes
+
+Not every coding agent supports hooks, and not all support MCP the same way. SMem combines three lightweight channels:
+
+```mermaid
+flowchart LR
+    subgraph Agents["AI Coding Agents"]
+        CC["Claude Code"]
+        CX["Codex CLI"]
+        AG["Antigravity / Cursor / Gemini CLI"]
+        OT["OpenCode / Copilot / Windsurf / Cline"]
+    end
+
+    subgraph Channels["Three Access Channels"]
+        MCP["MCP Server (smem mcp)"]
+        HOOK["Lifecycle Hooks (smem hook)"]
+        RULE["Rules / SKILL.md / CLI"]
+    end
+
+    subgraph Store["Plain Markdown Store"]
+        GL["~/.smem/global/"]
+        PL["~/.smem/projects/{repo-id}/"]
+    end
+
+    CC --> MCP
+    CX --> MCP
+    AG --> MCP
+    OT --> MCP
+    CC --> HOOK
+    CX --> HOOK
+    AG --> HOOK
+    OT --> RULE
+
+    MCP --> GL
+    MCP --> PL
+    HOOK --> GL
+    HOOK --> PL
+    RULE --> GL
+    RULE --> PL
+```
+
+1. **Minimal MCP server (5 tools)**: `memory_index`, `memory_read`, `memory_write`, `memory_delete`, and `memory_search`, plus the live `smem://index` resource and `dream` consolidation prompt.
+2. **Deterministic lifecycle hooks**: inject `MEMORY.md` plus compact global preferences (up to 10 items / 2KB) at session start and after compaction, spot "remember / always" or "forget / change" intent on prompt submission (skipping one-off phrasing), and surface extra search matches when the index hits its limit. No LLM call runs inside hooks, and hooks fail open so they never block your session.
+3. **Rules and skills fallback**: maintains `AGENTS.md`, `GEMINI.md`, and open-standard `SKILL.md` files for clients without hooks or MCP.
+
+### Nine Built-in Agent Adapters
+
+Paths match `internal/adapters/setup.go`:
+
+| Tool                   | Flag Name     | MCP Config                            | Hooks                                             | Rules / Skill / Import                                                                                                                                                       |
+| ---------------------- | ------------- | ------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Code**        | `claude`      | `~/.claude.json`                      | `SessionStart`, `UserPromptSubmit`, `PostCompact` | Defaults to `native` mode via `autoMemoryDirectory`; supports `--from claude`                                                                                                |
+| **Codex CLI**          | `codex`       | `$CODEX_HOME/config.toml`             | `SessionStart`, `UserPromptSubmit`                | Maintains `AGENTS.md` and `SKILL.md`; supports `--from codex`                                                                                                                |
+| **Google Antigravity** | `antigravity` | `~/.gemini/config/mcp_config.json`    | `SessionStart`, `PreInvocation`                   | Installs `~/.gemini/config/skills/smem/SKILL.md` (see [How to Choose Google Antigravity Slash Commands by Workflow Stage](/en/posts/antigravity-slash-commands-by-workflow)) |
+| **Cursor**             | `cursor`      | `~/.cursor/mcp.json`                  | `sessionStart`, `beforeSubmitPrompt`              | Optional `--project-rules`                                                                                                                                                   |
+| **Gemini CLI**         | `gemini`      | `~/.gemini/settings.json`             | `BeforeAgent`                                     | Maintains `~/.gemini/GEMINI.md`                                                                                                                                              |
+| **OpenCode**           | `opencode`    | `~/.config/opencode/opencode.json`    | —                                                 | Maintains `~/.config/opencode/AGENTS.md`                                                                                                                                     |
+| **GitHub Copilot**     | `copilot`     | `~/.copilot/mcp-config.json`          | —                                                 | Writes `.github/copilot-instructions.md` with `--project-rules`                                                                                                              |
+| **Windsurf**           | `windsurf`    | `~/.codeium/windsurf/mcp_config.json` | —                                                 | Optional `--project-rules`                                                                                                                                                   |
+| **Cline / Roo Code**   | `cline`       | `<repo>/.roo/mcp.json`                | —                                                 | Supports `--from cline` for `memory-bank/`                                                                                                                                   |
+
+Any other stdio MCP client (such as Aider) can plug in directly with `command: "smem"` and `args: ["mcp"]`.
+
+## Everyday Workflow
+
+After setup and a restart, just talk normally:
+
+1. In Claude Code: "Remember that every production release in this repo needs approval from Alex." → saved to project memory and indexed in `MEMORY.md`.
+2. Open Codex CLI or Antigravity → the new session immediately sees the same index and global preferences, across any Git worktree of that repository.
+3. Later, when the process changes: "Forget the Alex approval rule; releases now go through CI." → the agent reads the current `etag`, verifies nothing changed concurrently, and updates or deletes the entry cleanly.
+
+## Guardrails Built In
+
+- **11-pattern secret scanner**: deterministically blocks private key headers, Anthropic/OpenAI keys, GitHub tokens, AWS/Google/Stripe keys, JWTs, and password-bearing database/MQ URIs (non-bypassable in MCP mode), and strips `<private>...</private>` blocks before saving.
+- **OS file locking + optimistic `etag` concurrency**: uses `flock` on Unix and `LockFileEx` on Windows with `fsync` atomic replacement. Updates and deletes require matching the 12-char SHA-256 `etag` from read time so stale sessions cannot clobber newer edits.
+- **Explicit overflow notice and search fallback**: when `MEMORY.md` hits 200 lines or 25KB, SMem appends a clear truncation notice rather than silently dropping entries, and supplements prompt hooks with built-in Chinese bigram + identifier-aware full-text search.
+
+## Links
+
+- GitHub repository: [https://github.com/evepupil/SMem](https://github.com/evepupil/SMem)
+- Project website: [https://smem.chaosyn.com](https://smem.chaosyn.com)
+- Latest release (v2.1.0): [https://github.com/evepupil/SMem/releases/latest](https://github.com/evepupil/SMem/releases/latest)
+- Related post: [How to Choose Google Antigravity Slash Commands by Workflow Stage](/en/posts/antigravity-slash-commands-by-workflow)
