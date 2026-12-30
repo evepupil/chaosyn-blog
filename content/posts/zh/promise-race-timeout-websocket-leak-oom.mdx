@@ -1,5 +1,5 @@
 ---
-title: "Promise.race 超时没有关掉 WebSocket，批量语音合成拖垮 2C2G 服务器，改用流式接口并移出生产链"
+title: "用 Promise.race 做超时导致 WebSocket 泄漏"
 description: "给 WebSocket 语音合成套 Promise.race 超时，超时后连接仍然开着，批量合成时孤儿连接累积到 OOM。处理方式是改用带握手超时的流式接口、降低并发，最终把这个免费引擎移出生产调度链。文中写明哪些验证缺失。"
 published: "2026-12-30"
 locale: "zh-CN"

@@ -1,5 +1,5 @@
 ---
-title: "Fixing a White Screen Caused by Appending Hex Alpha to an oklch Color in canvas addColorStop"
+title: "White Screen After Switching Theme Colors to oklch"
 description: "After the theme color became oklch, a Next.js home page went blank in production while the local build passed. Appending a hex alpha like 55 to oklch(...) is not a valid color, so addColorStop threw. color-mix() adds alpha safely."
 published: "2026-12-30"
 locale: "en"

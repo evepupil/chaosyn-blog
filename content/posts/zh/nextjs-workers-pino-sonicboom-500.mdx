@@ -1,5 +1,5 @@
 ---
-title: "Next.js 部署到 Cloudflare Workers 后请求报 500，堆栈指向 Pino 的 SonicBoom，改用 console 日志解决"
+title: "Cloudflare Workers 上 Pino 日志导致请求 500"
 description: "Next.js 经 OpenNext 部署到 Cloudflare Workers，构建和 dry-run 都通过，线上首个健康检查却失败，堆栈含 SonicBoom、node:fs.write。Pino 默认往 stdout 的文件描述符写日志；改用 console 日志并移除 pino 后恢复。"
 published: "2026-12-30"
 locale: "zh-CN"

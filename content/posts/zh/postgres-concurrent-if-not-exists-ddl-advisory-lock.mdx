@@ -1,5 +1,5 @@
 ---
-title: "多个服务同时启动建表，PostgreSQL 报 tuple concurrently updated 的解决办法"
+title: "并发建表时 PostgreSQL 报 tuple concurrently updated"
 description: "两个服务共用一个 PostgreSQL，启动时各自执行 CREATE TABLE IF NOT EXISTS，同时启动会撞上 tuple concurrently updated 或 pg_type 重复错误，审计写入被标记为损坏。把初始化放进事务并先取 pg_advisory_xact_lock，让各方轮流执行可以解决。"
 published: "2026-12-30"
 locale: "zh-CN"

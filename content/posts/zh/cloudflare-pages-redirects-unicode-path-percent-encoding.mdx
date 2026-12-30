@@ -1,5 +1,5 @@
 ---
-title: "Cloudflare Pages 的 _redirects 里写中文旧路径不生效，把规则改成百分号编码可以解决"
+title: "Cloudflare Pages 重定向规则里的中文路径不生效"
 description: "迁移博客时，_redirects 里直接写中文旧路径，Cloudflare Pages 上的公网冒烟发现这些规则没有生效。生成规则时对来源和目标做 encodeURI，写成浏览器实际发送的百分号编码路径，线上旧地址返回单跳 301。"
 published: "2026-12-30"
 locale: "zh-CN"

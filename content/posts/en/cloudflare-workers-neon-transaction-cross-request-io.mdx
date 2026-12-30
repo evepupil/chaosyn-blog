@@ -1,5 +1,5 @@
 ---
-title: "Fixing Neon transactions on Cloudflare Workers by creating and closing the Drizzle pool inside each request"
+title: "Neon Transactions Fail on Cloudflare Workers"
 description: "On Workers, a Drizzle + Neon balance transaction failed on the HTTP driver, and a module-level WebSocket pool was then reused across requests. The fix: HTTP for plain queries, a pool created and closed inside each request for transactions."
 published: "2026-12-30"
 locale: "en"

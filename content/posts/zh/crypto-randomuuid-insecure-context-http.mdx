@@ -1,5 +1,5 @@
 ---
-title: "用 HTTP 和局域网地址打开页面报 crypto.randomUUID is not a function 的解决办法"
+title: "局域网 HTTP 页面报 crypto.randomUUID is not a function"
 description: "管理台通过 http:// 加局域网地址访问时，调用 crypto.randomUUID() 抛 TypeError。该方法只在安全上下文里存在，而 getRandomValues() 不受限制。封装成 randomUUID、getRandomValues、Math.random 三级兜底即可。"
 published: "2026-12-30"
 locale: "zh-CN"

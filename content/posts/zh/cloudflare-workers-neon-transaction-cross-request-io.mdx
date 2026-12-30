@@ -1,5 +1,5 @@
 ---
-title: "Cloudflare Workers 上用 Drizzle 连 Neon 做事务，改成每次请求内新建并关闭连接池"
+title: "Cloudflare Workers 上 Neon 数据库事务执行失败"
 description: "Workers 上的 Next.js 项目用 Drizzle 连 Neon，余额扣减事务先因 HTTP 驱动不支持而失败，换成模块级 WebSocket 连接池后又被生产日志确认跨请求复用 I/O。处理方式是普通查询走 HTTP，事务在请求内新建并关闭连接池。"
 published: "2026-12-30"
 locale: "zh-CN"

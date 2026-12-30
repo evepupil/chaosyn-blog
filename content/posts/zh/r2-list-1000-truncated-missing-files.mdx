@@ -1,5 +1,5 @@
 ---
-title: "R2 目录列表只显示前 1000 项，超过的文件从界面消失，按 truncated 和 cursor 翻页可以解决"
+title: "R2 目录超过 1000 个文件后列表显示不全"
 description: "基于 Workers 和 R2 的个人网盘里，直接子项超过 1000 的文件夹只显示前 1000 项，其余对象仍在 R2 却从界面消失。原因是 list 单次最多返回 1000 条，代码没检查 truncated。服务端透出 cursor，前端按页拉取并防止串目录。"
 published: "2026-12-30"
 locale: "zh-CN"

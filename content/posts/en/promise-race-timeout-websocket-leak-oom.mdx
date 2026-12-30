@@ -1,5 +1,5 @@
 ﻿---
-title: "Fixing a WebSocket leak behind a Promise.race timeout that ran batch speech synthesis out of memory"
+title: "Promise.race Timeout Leaks WebSockets and Exhausts Memory"
 description: "A Promise.race timeout around a WebSocket speech call left the connection open, and orphaned sockets piled up until the server hit OOM. The fix: streaming with a handshake timeout, lower concurrency, and removing the engine."
 published: "2026-12-30"
 locale: "en"

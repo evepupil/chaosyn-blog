@@ -1,5 +1,5 @@
 ---
-title: "Fixing PostgreSQL 'tuple concurrently updated' When Two Services Run CREATE TABLE IF NOT EXISTS at Startup"
+title: "PostgreSQL 'tuple concurrently updated' on Concurrent Table Creation"
 description: "Two services sharing one PostgreSQL database ran CREATE TABLE IF NOT EXISTS on boot. Started together, they hit tuple concurrently updated and the audit sink broke. Taking pg_advisory_xact_lock in a transaction runs bootstrap one at a time."
 published: "2026-12-30"
 locale: "en"

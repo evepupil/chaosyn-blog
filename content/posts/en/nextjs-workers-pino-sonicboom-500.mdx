@@ -1,5 +1,5 @@
 ---
-title: "Fix Next.js 500 Errors on Cloudflare Workers Caused by Pino's SonicBoom by Logging Through console"
+title: "Pino Logging Returns 500 on Cloudflare Workers"
 description: "A Next.js app on Cloudflare Workers via OpenNext passed build and dry run, but the first live health check returned 500 with SonicBoom in the stack. Pino writes to the stdout file descriptor, which Workers lacks; console logging fixed it."
 published: "2026-12-30"
 locale: "en"

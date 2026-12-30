@@ -1,5 +1,5 @@
 ---
-title: "Fixing a Windows Daemon That Killed an Unrelated Process After a PID Was Reused"
+title: "Windows PID Reuse Made a Daemon Kill the Wrong Process"
 description: "After a restart, a daemon identified adopted child processes by PID and image name node.exe. Windows reused a PID and a timeout killed an unrelated node program. Store when the PID was obtained and check creation time before killing."
 published: "2026-12-30"
 locale: "en"
