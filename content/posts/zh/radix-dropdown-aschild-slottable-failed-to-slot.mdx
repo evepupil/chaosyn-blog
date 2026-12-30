@@ -1,0 +1,89 @@
+---
+title: "下拉菜单选项加 asChild 变成链接后报 failed to slot onto its children，用 Radix 的 Slottable 解决"
+description: "shadcn/ui 的下拉菜单选项旁边有一个打勾图标。给选项加 asChild 把它渲染成链接时，Radix Slot 看到两个并排子元素，抛出 Primitive.div failed to slot onto its children。用 Slot.Slottable 包住 children 即可。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "前端"
+draft: true
+pinned: false
+translationKey: "radix-dropdown-aschild-slottable-failed-to-slot"
+---
+
+一个多语言的 Next.js 静态站，点开顶栏的语言菜单，页面直接弹出错误 `Primitive.div failed to slot onto its children`。语言菜单用 shadcn/ui 的下拉菜单，选项通过 `asChild` 渲染成链接；而 shadcn 生成的 `DropdownMenuRadioItem` 在 `children` 旁边还并排放了一个打勾图标。Radix 的 `Slot` 只能把属性合并到唯一一个子元素上，看到两个并排的子元素就抛错。在组件里用 `Slot.Slottable` 包住 `children`，告诉 Radix 哪个子元素是被合并的目标，打勾图标会被收进这个链接里，问题就消失了。
+
+## 问题详情
+
+这是一个按语言拆分页面的静态站，顶栏和页脚各有一个语言菜单。菜单用 shadcn/ui 生成的 `dropdown-menu.tsx`，每个语言选项是 `DropdownMenuRadioItem`，并通过 `asChild` 把选项渲染成指向对应语言页面的链接。版本取自修复提交时的依赖：`radix-ui` 1.6.7、`@radix-ui/react-slot` 1.3.3、React 19.2.8、Next.js 16.3.6。
+
+点击顶栏的地球按钮后，页面弹出错误：
+
+```text
+Primitive.div failed to slot onto its children. Expected a single React element child or `Slottable`.
+```
+
+顶栏和页脚两个语言菜单都有这个问题。线上只开放英语，页脚只显示语言名、不弹菜单，同时打开多种语言的只有本机预览，所以问题一直没有被发现。
+
+## 排查与原因
+
+### 并排的图标和链接
+
+shadcn/ui 生成的选项组件，在 `children` 之前放了一个绝对定位的 `span`，里面是 Radix 的 `ItemIndicator` 和一个 `CheckIcon`。组件的 JSX 大致是：
+
+```tsx
+<DropdownMenuPrimitive.RadioItem {...props}>
+  <span className="absolute right-2 ...">
+    <DropdownMenuPrimitive.ItemIndicator>
+      <CheckIcon />
+    </DropdownMenuPrimitive.ItemIndicator>
+  </span>
+  {children}
+</DropdownMenuPrimitive.RadioItem>
+```
+
+调用方传入的 `props` 里有 `asChild`，`children` 是一个链接。`RadioItem` 最终渲染成 `Primitive.div`，`asChild` 让它改用 `Slot`：不再生成 `div`，而是把自己的属性、事件和 `ref` 合并到子元素上。此时 `Slot` 收到的子元素是两个，一个是图标的 `span`，一个是链接。
+
+### Slot 只接受一个子元素，或者一个 Slottable
+
+Radix 文档说明，组件有多个子元素时，要用 `Slottable` 指明哪个子元素接收属性。本机依赖里的 `@radix-ui/react-slot` 1.3.3 源码也是这个逻辑：`Slot` 遍历 `children`，没有找到 `Slottable`、而子元素又不是单个有效元素时，就抛出下面的错误，`Primitive.div` 是错误里的组件名：
+
+```text
+<ownerName> failed to slot onto its children. Expected a single React element child or `Slottable`.
+```
+
+在不使用 `asChild` 时，`RadioItem` 渲染成普通的 `div`，多个子元素没有问题，所以这个组件在大多数用法里都能正常工作，只在 `asChild` 加多个子元素的组合下失败。
+
+## 解决办法
+
+在 `DropdownMenuRadioItem` 和 `DropdownMenuCheckboxItem` 里，把 `{children}` 换成 `Slot.Slottable` 包住的版本，`Slot` 从 `radix-ui` 引入：
+
+```tsx
+import { DropdownMenu as DropdownMenuPrimitive, Slot } from "radix-ui";
+
+<DropdownMenuPrimitive.RadioItem {...props}>
+  <span className="absolute right-2 ...">
+    <DropdownMenuPrimitive.ItemIndicator>
+      <CheckIcon />
+    </DropdownMenuPrimitive.ItemIndicator>
+  </span>
+  <Slot.Slottable>{children}</Slot.Slottable>
+</DropdownMenuPrimitive.RadioItem>;
+```
+
+`Slot` 找到 `Slottable` 后，把它的子元素当作合并目标，其余并排的元素放进这个目标里面：属性、事件和 `ref` 合并到链接上，打勾图标成为链接的子节点。语言菜单里的链接因此会包含打勾图标。没有使用 `asChild` 时，`Slottable` 只是透明地渲染 `children`，原来的写法不受影响。
+
+## 验证结果
+
+- 提交给两个选项组件都加了 `Slottable`，还在项目的截图脚本里增加了两个场景：打开顶栏和页脚的语言菜单。脚本按地球图标找按钮，各语言页面都能用；菜单如果再次报错，截图上就是错误提示。项目约定这类界面问题不写单元测试，靠实际画面检查。提交说明没有记录修复后这两张截图的结果。
+- 为了写这篇文章，用本机依赖单独重放了 `Slot` 的行为：用 `radix-ui` 1.6.7、`@radix-ui/react-primitive` 2.1.10 和 React 19.2.8 渲染一个与 shadcn 选项结构相同的组件，在 Node 里用 `renderToStaticMarkup` 输出：
+  - 带 `asChild`、不包 `Slottable`：抛出上面完整的 `Primitive.div failed to slot onto its children` 报错；
+  - 带 `asChild`、包 `Slottable`：输出 `<a href="/en"><span class="indicator">[v]</span>English</a>`，图标进入链接；
+  - 不带 `asChild`：包不包 `Slottable`，输出都是同样的 `div` 加图标加文字。
+
+验证的边界：重放用的是结构相同的替身组件，没有渲染真实的 Radix 下拉菜单，因为菜单内容依赖浏览器里的 Portal；菜单在页面中的实际显示以及打勾图标的位置没有在这里验证。
+
+## 参考资料
+
+- [Radix Primitives：Slot（Slottable）](https://www.radix-ui.com/primitives/docs/utilities/slot)
+- [Radix Primitives：Composition（asChild）](https://www.radix-ui.com/primitives/docs/guides/composition)

@@ -1,0 +1,130 @@
+---
+title: "MCP Tool Shows No Parameters in tools/list and Fails With expected array"
+description: "With the MCP TypeScript SDK and Zod 4, an input schema using .transform() or .and() makes tools/list return empty properties, so clients cannot tell a parameter is an array. Keep a plain z.object and normalize in the handler."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "MCP"
+  - "TypeScript"
+draft: true
+pinned: false
+translationKey: "mcp-zod-transform-empty-input-schema"
+---
+
+In a TypeScript MCP server, the search tool `recall` takes a `queries` parameter that must be an array of strings. An AI client passed it as a single string, the server rejected it with `expected array`, and the client had no schema to learn from, so it kept retrying blindly. The tool's input schema ended in Zod's `.transform()`, and the MCP SDK does not treat that as an object schema, so `tools/list` returned an empty `properties`. Keeping the input schema a plain `z.object(...)` and moving the normalization into the handler lets clients see the full parameter definition.
+
+## Problem details
+
+The server registers tools with `@modelcontextprotocol/sdk` and describes their inputs with Zod 4. `recall` accepts one to five sub-queries as `queries: string[]`, plus optional time-range filters. The commit message records three layers of symptoms:
+
+1. When an AI client called `recall`, it serialized `queries` into the wrong shape. The commit message does not record which shape; the parameter description added later stresses never passing a bare string.
+2. The server rejected the request with `expected array`.
+3. The client could not get any parameter information from `tools/list`, so after the rejection it could only retry blindly.
+
+The fault was in the tool's input schema, not in the business code. A second tool, `search_assets_for_context`, joined two objects with `.and()` and was affected the same way.
+
+## Investigation and cause
+
+### tools/list returned empty properties
+
+The MCP specification defines a tool's `inputSchema` as JSON Schema, and clients use it to learn each parameter's name and type. To answer `tools/list`, the SDK first converts the Zod schema to JSON Schema. Before converting, it calls `normalizeObjectSchema()`. If the result is not an object schema, the SDK falls back to a fixed empty object:
+
+```js
+// @modelcontextprotocol/sdk 1.29.0, dist/esm/server/mcp.js
+inputSchema: (() => {
+    const obj = normalizeObjectSchema(tool.inputSchema);
+    return obj
+        ? toJsonSchemaCompat(obj, { strictUnions: true, pipeStrategy: 'input' })
+        : EMPTY_OBJECT_JSON_SCHEMA;   // { type: 'object', properties: {} }
+})(),
+```
+
+For Zod 4, `normalizeObjectSchema()` accepts a schema only when `def.type === 'object'` or it has a `shape`. In Zod 4.4.3, the schema types produced by each form are:
+
+| Form                | `_zod.def.type` |
+| ------------------- | --------------- |
+| `z.object(...)`     | `object`        |
+| `.superRefine(...)` | `object`        |
+| `.extend(...)`      | `object`        |
+| `.transform(...)`   | `pipe`          |
+| `.and(...)`         | `intersection`  |
+
+`.superRefine()` and `.extend()` still return an object schema. `.transform()` returns a pipe and `.and()` returns an intersection, and neither passes the SDK's check.
+
+### The server still validates, but advertises no parameters
+
+When a tool is called, the SDK validates the arguments against the tool's original schema, so the server does not let bad input through. The problem is what it advertises: the server validates against the full schema while the client sees an empty parameter list. The client cannot learn that `queries` is an array, and only the natural-language tool description remains as a hint.
+
+The local reproduction is in the verification section. The original client was not reproduced; only the server's `tools/list` output was checked.
+
+## Solution
+
+The commit `fix(mcp): keep tool inputSchemas as pure objects so ListTools exposes properties` did three things.
+
+**Keep input schemas plain objects.** Drop `.transform()` and `.and()`. Use `.superRefine()` for validation and `.extend()` to merge fields:
+
+```ts
+// Before: a trailing .transform() turns the schema into a pipe
+const recallInputSchema = z
+  .object({/* queries, createdAtFrom, createdAtTo ... */})
+  .superRefine(validateCreatedAt)
+  .transform(normalizeCreatedAt);
+
+// After: still an object schema
+const recallInputSchema = z
+  .object({/* queries, createdAtFrom, createdAtTo ... */})
+  .superRefine(validateCreatedAt);
+
+// .and(z.object({...})) becomes .extend({...}) in the same way
+```
+
+**Move normalization into the handler.** What `.transform()` used to do was convert `YYYY-MM-DD` dates into ISO timestamps with an offset, using the timezone offset. Each tool handler now does it explicitly before calling the business function:
+
+```ts
+withToolLogging("recall", async (input) => {
+  const { createdAtFrom, createdAtTo } = normalizeCreatedAtFilters(input);
+  return recallMemories(bindings, {
+    queries: input.queries,
+    createdAtFrom,
+    createdAtTo /* ... */,
+  });
+});
+```
+
+The REST endpoints still use the schema with `.transform()` and are unaffected. The MCP layer uses a raw schema without a transform (`assetSearchPayloadRawSchema`), and both layers share the same date-normalization function.
+
+**Write the parameter format into `.describe()` and the tool description.** Even with a complete schema, a model can pass the wrong shape. The description of `queries` now says it must be a JSON array of one to five strings, an array even for a single query, never a bare string, and gives an example.
+
+A regression test goes through the real SDK `listTools` path. It asserts that `inputSchema.properties.queries` for `recall` has type `array` and `maxItems` 5, that `required` contains `queries`, and that `search_assets`, `search_assets_for_context`, and `list_assets` all expose non-empty `properties`.
+
+## Verification results
+
+The regression test covers the assertions above; the commit message does not record a test run. The reproduction below was done separately and does not depend on the original project code.
+
+Environment: Node.js v24.22.1, `@modelcontextprotocol/sdk` 1.29.0, and `zod` 4.4.3, the same SDK and Zod versions as the lockfile at the time of the fix. A client was connected to the server over the in-memory transport, five forms of the same input were registered, and `listTools()` was called:
+
+```ts
+const base = z.object({
+  queries: z.array(z.string()).min(1).max(5),
+  limit: z.number().optional(),
+});
+// plain / superRefine / extend+superRefine / transform / and
+```
+
+`plain`, `superRefine`, and `extend + superRefine` all return the full schema, with `queries` carrying `minItems: 1`, `maxItems: 5`, and `type: "array"`, and `required` set to `["queries"]`. `transform` and `and` return:
+
+```json
+{ "type": "object", "properties": {} }
+```
+
+Calling the `plain` and `transform` tools with `{ queries: "annual income" }` produces the same response for both: MCP error -32602 with `Invalid input: expected array, received string`. Validation uses the original schema, and the message matches the one in the commit.
+
+Only this combination of SDK and Zod was tested. How other SDK versions handle pipe types was not checked. If you upgrade and still need `.transform()` on an input schema, inspect the `tools/list` output yourself.
+
+## References
+
+- [MCP specification: Tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools): tools define `inputSchema` as JSON Schema
+- [Zod documentation: JSON Schema](https://zod.dev/json-schema)
+- [Zod documentation: API](https://zod.dev/api)
+- [MCP TypeScript SDK repository](https://github.com/modelcontextprotocol/typescript-sdk)

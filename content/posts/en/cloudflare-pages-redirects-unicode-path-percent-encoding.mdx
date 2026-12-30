@@ -1,0 +1,87 @@
+---
+title: "Cloudflare Pages _redirects Rules With Chinese Paths Do Not Match Unless You Percent-Encode the Source"
+description: "On Cloudflare Pages, _redirects rules with raw Chinese paths did not match during a blog migration. Generating them with encodeURI on source and target, as browsers send the path, makes the old URLs return a single-hop 301."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+draft: true
+pinned: false
+translationKey: "cloudflare-pages-redirects-unicode-path-percent-encoding"
+---
+
+A blog migrated from an old site to Cloudflare Pages had old article URLs containing Chinese characters, such as `/posts/ai-agent-深度学习指南`. After those URLs were written into `_redirects` as they were and deployed, the production smoke test found that the old URLs did not redirect to the new articles. The Pages documentation does not say how `_redirects` matches non-ASCII paths; in practice the rule has to use the percent-encoded form that browsers actually send. Having the generator run `encodeURI` on both source and target, while the config file keeps the readable Chinese, made the old URLs return a single-hop 301.
+
+## Problem details
+
+The site is a static Next.js export deployed on Cloudflare Pages. During the migration, 18 Chinese articles from the old site received new slugs, and their old URLs had to redirect permanently to the new ones. The mapping lives in `redirects.config.ts`, the build generates `public/_redirects` from it, and each old URL produces two rules, one with a trailing slash and one without, both with status 301.
+
+The first version of the generated rules kept the Chinese characters:
+
+```text
+/posts/ai-agent-深度学习指南 /posts/ai-agent-3114342e/ 301
+/posts/ai-agent-深度学习指南/ /posts/ai-agent-3114342e/ 301
+```
+
+The build and unit tests raised no errors, and the unit test at the time asserted exactly the raw Chinese strings, so it could not detect the problem. After deployment, the production smoke test sent a request to each old URL without following redirects, and required a 301 whose `Location` pointed at the new URL from the config. It found that Pages did not match the Chinese rules.
+
+The exact response status of the failing smoke run was not saved; the repository documentation only records the conclusion that Pages did not match the raw Chinese rules.
+
+## Investigation and cause
+
+### The request path is percent-encoded
+
+Before sending a request, browsers and HTTP clients encode non-ASCII characters in the URL path as percent-encoded UTF-8. The smoke script builds request URLs with `new URL(path, baseUrl)`. Replaying the same old URL in Node locally:
+
+```text
+new URL("/posts/ai-agent-深度学习指南/", "https://example.com").pathname
+/posts/ai-agent-%E6%B7%B1%E5%BA%A6%E5%AD%A6%E4%B9%A0%E6%8C%87%E5%8D%97/
+```
+
+This is identical to `encodeURI("/posts/ai-agent-深度学习指南/")`. The request path that reaches the server is the encoded `%E6%B7%B1...`, while the rule in `_redirects` holds the Chinese characters, so the two strings differ.
+
+### How Pages matches
+
+Cloudflare's Pages redirects documentation defines the `_redirects` format, the rule limits, and the status codes. It does not say whether non-ASCII characters in a rule are matched literally or encoded first. The conclusion here therefore comes only from this smoke test: the rule with Chinese characters did not take effect, and the encoded rule did. That agrees with the observation that the request path arrives already encoded, but there is no official document to cite for it.
+
+### Whether encoding breaks other rules
+
+`encodeURI` does not encode `*` or `:`. The local replay confirmed that `/posts/en/*` and `/en/posts/:splat` pass through `encodeURI` unchanged, so the splat rules already in the project are unaffected.
+
+`encodeURI` does encode `%` itself, as `%25`: `/a%E6%B7%B1` becomes `/a%25E6%25B7%25B1`. The input must therefore be the raw, unencoded path, never one that was already encoded. The project's validation already rejects slugs containing whitespace, `/`, `?`, or `#`, and the config holds readable Chinese, so nothing is encoded twice.
+
+## Solution
+
+The generator runs `encodeURI` on both the source and the target when it writes each rule:
+
+```ts
+export function serializeRedirectRule(rule: RedirectRule): string {
+  return `${encodeURI(rule.from)} ${encodeURI(rule.to)} ${rule.status}`;
+}
+```
+
+The slugs in `redirects.config.ts` stay readable Chinese, so editing and reviewing the config does not mean reading encoded strings. The generated `public/_redirects` becomes:
+
+```text
+/posts/ai-agent-%E6%B7%B1%E5%BA%A6%E5%AD%A6%E4%B9%A0%E6%8C%87%E5%8D%97 /posts/ai-agent-3114342e/ 301
+/posts/ai-agent-%E6%B7%B1%E5%BA%A6%E5%AD%A6%E4%B9%A0%E6%8C%87%E5%8D%97/ /posts/ai-agent-3114342e/ 301
+```
+
+The target also goes through `encodeURI`. These new slugs are all ASCII, so the result does not change, but treating source and target alike avoids repeating the problem if a target ever contains Chinese.
+
+## Verification
+
+- In the unit test `redirects.test.ts`, the two assertions that compared raw Chinese strings now compare the `encodeURI` output, covering the rule without and with the trailing slash.
+- `pnpm build` regenerates `_redirects` and checks every rule in the config.
+- After deployment, the smoke script sends requests to the 18 old article URLs and requires a single-hop 301 to the correct target path. The repository documentation lists this step in its test method; the output of the smoke run after the fix was not saved separately.
+- For this article, `curl` requested the two encoded old URLs above on the live site without following redirects. Both the trailing-slash and the no-trailing-slash URL returned `HTTP/1.1 301 Moved Permanently` with `Location: /posts/ai-agent-3114342e/`.
+- The encoding comparison was also replayed in local Node v24.22.1: `new URL(...).pathname` and `encodeURI(...)` produced the same output for this slug, `*` and `:` were left alone, and `%` was encoded a second time.
+
+Verification boundary: the `curl` check covers the encoded rules that are deployed now. The raw Chinese rules were not redeployed to reproduce the failure. Cloudflare has no official documentation on how `_redirects` matches non-ASCII paths, so "the raw rule does not match" rests on the project's smoke record at the time, and the status of the failing response was not saved. The equivalence of `encodeURI` and browser encoding was compared only on this one slug.
+
+## References
+
+- [Cloudflare Pages: Redirects](https://developers.cloudflare.com/pages/configuration/redirects/)
+- [MDN: encodeURI()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/encodeURI)
+- [MDN: URL.pathname](https://developer.mozilla.org/en-US/docs/Web/API/URL/pathname)

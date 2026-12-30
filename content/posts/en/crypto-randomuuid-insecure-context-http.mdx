@@ -1,0 +1,117 @@
+---
+title: "Fixing crypto.randomUUID is not a function When a Page Is Opened Over Plain HTTP"
+description: "An admin console opened over http:// on a LAN address threw a TypeError from crypto.randomUUID(), which exists only in secure contexts. A fallback chain of randomUUID, getRandomValues, and Math.random fixes it."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Frontend"
+  - "JavaScript"
+draft: true
+pinned: false
+translationKey: "crypto-randomuuid-insecure-context-http"
+---
+
+When a front-end admin console was opened through `http://` and a LAN address, clicking "New", "Add rule", or "Import CSV" threw `TypeError: crypto.randomUUID is not a function`. The same buttons worked over `localhost` or HTTPS. Browsers expose `crypto.randomUUID()` only in secure contexts, and a plain-HTTP page on a non-loopback address is not one, so the method is `undefined` there. Wrapping UUID generation in a three-tier fallback (`randomUUID`, then a v4 UUID assembled from `getRandomValues`, then `Math.random`) restored all three entry points.
+
+## Problem details
+
+The affected app was a Vite + React admin console deployed on an internal network without TLS. Users opened it at an address such as `http://intranet.example.com:8080`. Three places in the code called `crypto.randomUUID()` to give front-end-created objects an id: adding a detection capability to a policy, adding a custom rule, and importing a dictionary CSV.
+
+Development had always happened on `localhost`, so nothing looked wrong. After deployment, opening the console at the address above and clicking any of those buttons failed immediately:
+
+```text
+TypeError: crypto.randomUUID is not a function
+```
+
+The action stopped at that point and the new object was never created.
+
+## Investigation and cause
+
+The message says `crypto.randomUUID` is not a function, which means the property itself is `undefined`; no call failed midway. A small page that printed the relevant properties was opened through `localhost` and through the machine's LAN address, and the results differ:
+
+| Address                  | `window.isSecureContext` | `typeof crypto.randomUUID` | `typeof crypto.getRandomValues` |
+| ------------------------ | ------------------------ | -------------------------- | ------------------------------- |
+| `http://localhost:18080` | `true`                   | `function`                 | `function`                      |
+| `http://<LAN IP>:18080`  | `false`                  | `undefined`                | `function`                      |
+
+MDN marks `Crypto.randomUUID()` as available only in secure contexts. A top-level page is a secure context only when it is served over HTTPS or from a loopback address such as `localhost`; `http://` with a LAN address or a domain name is not. `Crypto.getRandomValues()` is the only member of the `Crypto` interface that can be used from an insecure context, and it was a `function` on the same page.
+
+The compiler cannot catch this. In TypeScript 5.9.3's `lib.dom.d.ts`, for example, `randomUUID()` is declared as a method that always exists on `Crypto`, with no optional marker, so type checking has no way to know it may be missing at runtime.
+
+## Solution
+
+When you cannot require every user to switch to HTTPS, wrap the call in a `uuidv4()` helper that degrades by capability:
+
+1. Use `crypto.randomUUID()` if it exists.
+2. Otherwise fill 16 random bytes with `crypto.getRandomValues()`, set the version and variant bits by hand, and format the result.
+3. Only when `crypto` is missing altogether, fill those 16 bytes with `Math.random()`.
+
+This is the implementation from the commit, with comments removed:
+
+```ts
+export function uuidv4(): string {
+  const c: Crypto | undefined =
+    typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+
+  if (c && typeof c.randomUUID === "function") {
+    return c.randomUUID();
+  }
+
+  const bytes = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === "function") {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80; // variant 10xx
+
+  const hex: string[] = [];
+  for (let i = 0; i < 256; i++) hex.push((i + 0x100).toString(16).slice(1));
+  const b = bytes;
+  return (
+    hex[b[0]!]! +
+    hex[b[1]!]! +
+    hex[b[2]!]! +
+    hex[b[3]!]! +
+    "-" +
+    hex[b[4]!]! +
+    hex[b[5]!]! +
+    "-" +
+    hex[b[6]!]! +
+    hex[b[7]!]! +
+    "-" +
+    hex[b[8]!]! +
+    hex[b[9]!]! +
+    "-" +
+    hex[b[10]!]! +
+    hex[b[11]!]! +
+    hex[b[12]!]! +
+    hex[b[13]!]! +
+    hex[b[14]!]! +
+    hex[b[15]!]!
+  );
+}
+```
+
+The two bit operations make the output a valid v4 UUID. The top four bits of byte 7 are fixed to `0100` (version 4), and the top two bits of byte 9 are fixed to `10` (the RFC 4122 variant). Skip either step and the string is not a valid v4 UUID.
+
+All three `crypto.randomUUID()` calls were replaced with `uuidv4()`.
+
+`Math.random()` in the third tier is not a cryptographically secure random source. The ids generated here are only list keys and object identifiers sent to the backend; they do not protect anything. A value that must be unpredictable, such as a token or a session identifier, must not use this fallback. Generate it on the backend, or serve the page over HTTPS. As a deployment fix, putting TLS in front of the internal service, or forwarding the port to the local machine and opening it as `localhost`, also brings `randomUUID()` back and is the more thorough option.
+
+## Verification results
+
+The notes in commit `72284b6` record only that type checking, lint, and the build passed; they do not mention clicking through the pages over plain HTTP. The checks below were added later:
+
+- Browser behavior: a static page served by Node was opened in headless Microsoft Edge 159.0.4402.78, once through `localhost` and once through the machine's LAN IP, producing the table above. Over the LAN IP, calling `crypto.randomUUID()` threw `TypeError: crypto.randomUUID is not a function`, while a v4 UUID assembled by hand from `getRandomValues` on the same page was generated normally.
+- Three-tier fallback: on Node v24.22.1, the commit's `uuid.ts` was loaded as is. `globalThis.crypto` was swapped to simulate three environments (the full `crypto` object, an object with only `getRandomValues`, and no `crypto` at all). Each produced 1000 ids; all matched the v4 format (version nibble 4, variant nibble 8, 9, a, or b) and none repeated.
+
+The third tier was verified only in Node, by removing `crypto`. In browsers `getRandomValues` is available even in insecure contexts, so that tier was never reached there. The three affected pages of the real console were also not clicked through again.
+
+## References
+
+- [MDN: Crypto.randomUUID()](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/randomUUID)
+- [MDN: Crypto.getRandomValues()](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues)
+- [MDN: Secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)

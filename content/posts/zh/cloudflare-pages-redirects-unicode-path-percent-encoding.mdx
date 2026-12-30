@@ -1,0 +1,87 @@
+---
+title: "Cloudflare Pages 的 _redirects 里写中文旧路径不生效，把规则改成百分号编码可以解决"
+description: "迁移博客时，_redirects 里直接写中文旧路径，Cloudflare Pages 上的公网冒烟发现这些规则没有生效。生成规则时对来源和目标做 encodeURI，写成浏览器实际发送的百分号编码路径，线上旧地址返回单跳 301。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+draft: true
+pinned: false
+translationKey: "cloudflare-pages-redirects-unicode-path-percent-encoding"
+---
+
+一个博客从旧站迁移到 Cloudflare Pages，旧文章的地址里带中文，比如 `/posts/ai-agent-深度学习指南`。把这些地址原样写进 `_redirects` 并部署后，公网冒烟检查发现旧地址没有跳到新文章。Pages 官方文档没有说明 `_redirects` 如何匹配非 ASCII 路径；实测的结果是，规则里要写浏览器实际发出的百分号编码形式。让生成器在输出规则时对来源和目标做 `encodeURI`，配置文件里仍保留可读的中文，线上旧地址返回单跳 301。
+
+## 问题详情
+
+这个站点是 Next.js 静态导出，部署在 Cloudflare Pages。迁移时旧站的 18 篇中文文章换了新 slug，旧地址需要永久跳转到新地址。项目把映射集中写在 `redirects.config.ts`，构建时生成 `public/_redirects`，每个旧地址生成带尾斜杠和不带尾斜杠两条规则，状态码是 301。
+
+第一版生成的规则直接保留中文：
+
+```text
+/posts/ai-agent-深度学习指南 /posts/ai-agent-3114342e/ 301
+/posts/ai-agent-深度学习指南/ /posts/ai-agent-3114342e/ 301
+```
+
+构建和单元测试都没有报错，单元测试当时断言的正是中文原文，所以发现不了这个问题。部署后运行公网冒烟，冒烟脚本对每个旧地址发请求，不跟随跳转，要求响应是 301，并且 `Location` 指向配置里的新地址。检查发现 Pages 没有匹配这些中文规则。
+
+当时没有保存冒烟失败时的具体响应状态，仓库文档只记录了「Pages 不匹配原始中文规则」这个结论。
+
+## 排查与原因
+
+### 请求里的路径是百分号编码的
+
+浏览器和 HTTP 客户端发出请求前，会把 URL 路径里的非 ASCII 字符按 UTF-8 编码成百分号形式。冒烟脚本用 `new URL(path, baseUrl)` 构造请求地址，在本机 Node 里重放同一个旧地址：
+
+```text
+new URL("/posts/ai-agent-深度学习指南/", "https://example.com").pathname
+/posts/ai-agent-%E6%B7%B1%E5%BA%A6%E5%AD%A6%E4%B9%A0%E6%8C%87%E5%8D%97/
+```
+
+这个结果和 `encodeURI("/posts/ai-agent-深度学习指南/")` 完全一致。线上收到的请求路径是编码后的 `%E6%B7%B1...`，而 `_redirects` 里写的是中文字符，两边字符串不同。
+
+### Pages 的匹配行为
+
+Cloudflare 的 Pages 重定向文档规定了 `_redirects` 的格式、数量上限和状态码，没有说明规则里的非 ASCII 字符是原样匹配，还是会先编码再匹配。因此这里的结论只来自这次冒烟：写中文的规则没有生效，改写成编码后的规则生效了。它符合「请求路径已经被编码」这个现象，但没有官方文档可以引用。
+
+### 其他规则是否会被编码破坏
+
+`encodeURI` 不会编码 `*` 和 `:`。本机重放确认，`/posts/en/*` 和 `/en/posts/:splat` 经过 `encodeURI` 后保持不变，项目里已有的通配符规则不受影响。
+
+`encodeURI` 会把 `%` 本身编码成 `%25`：`/a%E6%B7%B1` 会变成 `/a%25E6%25B7%25B1`。所以输入必须是未编码的原始路径，不能把已经编码过的路径再传进来。项目的校验已经要求文章 slug 里不含空白、`/`、`?`、`#`，配置里写的是可读的中文，不会二次编码。
+
+## 解决办法
+
+生成器输出每条规则时，对来源和目标都做 `encodeURI`：
+
+```ts
+export function serializeRedirectRule(rule: RedirectRule): string {
+  return `${encodeURI(rule.from)} ${encodeURI(rule.to)} ${rule.status}`;
+}
+```
+
+`redirects.config.ts` 里的 slug 仍然是可读的中文，修改和代码审查时不用面对一串编码。生成的 `public/_redirects` 变成：
+
+```text
+/posts/ai-agent-%E6%B7%B1%E5%BA%A6%E5%AD%A6%E4%B9%A0%E6%8C%87%E5%8D%97 /posts/ai-agent-3114342e/ 301
+/posts/ai-agent-%E6%B7%B1%E5%BA%A6%E5%AD%A6%E4%B9%A0%E6%8C%87%E5%8D%97/ /posts/ai-agent-3114342e/ 301
+```
+
+目标地址也过一遍 `encodeURI`。这批新 slug 都是 ASCII，结果不变，对来源和目标一视同仁可以避免以后目标也带中文时再出一次同样的问题。
+
+## 验证结果
+
+- 单元测试 `redirects.test.ts` 里，原来断言中文字符串的两处，改成断言 `encodeURI` 之后的字符串，分别覆盖不带尾斜杠和带尾斜杠的规则。
+- `pnpm build` 重新生成 `_redirects`，并检查配置里的全部规则。
+- 部署后的冒烟脚本对 18 个旧文章地址发请求，要求单跳 301 和正确的目标路径；仓库文档把这一步写入测试方法，没有单独保存修复后那次冒烟的输出。
+- 为了写这篇文章，用 `curl` 对线上站点请求了上面两条编码后的旧地址，不跟随跳转，带尾斜杠和不带尾斜杠的地址都返回 `HTTP/1.1 301 Moved Permanently`，`Location` 是 `/posts/ai-agent-3114342e/`。
+- 同时在本机 Node v24.22.1 里重放了上面的编码对比：`new URL(...).pathname` 与 `encodeURI(...)` 对这个 slug 的输出一致，`*` 和 `:` 不被编码，`%` 会被再次编码。
+
+验证的边界：`curl` 检查的是现在线上已经部署的编码规则，没有重新部署中文原文规则去复现失败；Cloudflare 对 `_redirects` 中非 ASCII 路径的匹配方式没有官方文档，「原文规则不匹配」这一点依赖项目当时公网冒烟的记录，失败时的具体响应状态没有保存；`encodeURI` 与浏览器编码的一致性只在这个 slug 上做了对比。
+
+## 参考资料
+
+- [Cloudflare Pages：Redirects](https://developers.cloudflare.com/pages/configuration/redirects/)
+- [MDN：encodeURI()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/encodeURI)
+- [MDN：URL.pathname](https://developer.mozilla.org/en-US/docs/Web/API/URL/pathname)

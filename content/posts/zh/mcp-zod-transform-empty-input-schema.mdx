@@ -1,0 +1,130 @@
+---
+title: "MCP 工具列表看不到入参、调用报 expected array 的解决办法"
+description: "TypeScript MCP SDK 搭配 Zod 4 时，入参 schema 末尾带 .transform() 或 .and()，tools/list 会返回空的 properties，客户端不知道数组参数该怎么传。入参 schema 保持纯 z.object，规范化挪到 handler 里可以解决。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "MCP"
+  - "TypeScript"
+draft: true
+pinned: false
+translationKey: "mcp-zod-transform-empty-input-schema"
+---
+
+一个用 TypeScript 写的 MCP 服务里，检索工具 `recall` 的 `queries` 参数应该是字符串数组，AI 客户端却把它序列化成了错误的形状，服务端返回 `expected array`，客户端又没有 schema 可以参考，只能盲目重试。原因是这个工具的入参 schema 末尾带了 Zod 的 `.transform()`，MCP SDK 在 `tools/list` 里把它当成"不是对象 schema"，返回了一个空的 `properties`。入参 schema 保持纯 `z.object(...)`，把规范化逻辑挪到 handler 里，客户端就能看到完整的参数定义。
+
+## 问题详情
+
+服务用 `@modelcontextprotocol/sdk` 注册工具，入参用 Zod 4 描述。`recall` 工具接收 1 到 5 个子查询，字段是 `queries: string[]`，还有可选的时间范围过滤。提交说明里记录的现象有三层：
+
+1. AI 客户端调用 `recall` 时，把 `queries` 序列化成了错误的形状（提交说明没有记录具体形状，后来加的参数描述里特别强调不要传裸字符串）；
+2. 服务端拒绝请求，报 `expected array`；
+3. 客户端从 `tools/list` 里拿不到任何参数说明，被拒绝后只能盲目重试。
+
+问题出在工具的入参 schema，而不是业务代码。另一个工具 `search_assets_for_context` 用了 `.and()` 拼接两个对象，同样受影响。
+
+## 排查与原因
+
+### tools/list 返回了空的 properties
+
+MCP 规范规定工具用 JSON Schema 描述 `inputSchema`，客户端靠它决定每个参数的名字和类型。SDK 在响应 `tools/list` 时，要先把 Zod schema 转成 JSON Schema。转换前会调用 `normalizeObjectSchema()`，只有结果是对象 schema 才继续转换，否则退回一个固定的空对象：
+
+```js
+// @modelcontextprotocol/sdk 1.29.0，dist/esm/server/mcp.js
+inputSchema: (() => {
+    const obj = normalizeObjectSchema(tool.inputSchema);
+    return obj
+        ? toJsonSchemaCompat(obj, { strictUnions: true, pipeStrategy: 'input' })
+        : EMPTY_OBJECT_JSON_SCHEMA;   // { type: 'object', properties: {} }
+})(),
+```
+
+`normalizeObjectSchema()` 对 Zod 4 的判断是 `def.type === 'object'` 或带有 `shape`。在 Zod 4.4.3 里分别看各种写法得到的类型：
+
+| 写法                | `_zod.def.type` |
+| ------------------- | --------------- |
+| `z.object(...)`     | `object`        |
+| `.superRefine(...)` | `object`        |
+| `.extend(...)`      | `object`        |
+| `.transform(...)`   | `pipe`          |
+| `.and(...)`         | `intersection`  |
+
+`.superRefine()` 和 `.extend()` 返回的仍然是对象 schema，`.transform()` 返回管道类型，`.and()` 返回交叉类型，两者都通不过 SDK 的判断。
+
+### 服务端校验照常进行，对外却宣告"没有参数"
+
+调用工具时，SDK 用工具原来的 schema 校验入参，所以服务端并不放过错误输入。出问题的是对外宣告：服务端按完整 schema 校验，客户端看到的却是空的参数列表。客户端拿不到 `queries` 是数组这一类型信息，只剩工具描述里的自然语言可以参考。
+
+本地复现见"验证结果"一节。原始客户端没有复现，只验证了服务端 `tools/list` 的输出。
+
+## 解决办法
+
+提交 `fix(mcp): keep tool inputSchemas as pure objects so ListTools exposes properties` 做了三件事。
+
+**入参 schema 只用纯对象写法。** 去掉 `.transform()` 和 `.and()`，校验用 `.superRefine()`，合并字段用 `.extend()`：
+
+```ts
+// 之前：末尾 .transform() 会让 schema 变成 pipe
+const recallInputSchema = z
+  .object({/* queries, createdAtFrom, createdAtTo ... */})
+  .superRefine(validateCreatedAt)
+  .transform(normalizeCreatedAt);
+
+// 之后：保持对象 schema
+const recallInputSchema = z
+  .object({/* queries, createdAtFrom, createdAtTo ... */})
+  .superRefine(validateCreatedAt);
+
+// .and(z.object({...})) 同理改成 .extend({...})
+```
+
+**规范化挪进 handler。** 原来 `.transform()` 做的事是把 `YYYY-MM-DD` 形式的日期按时区偏移换算成带偏移的 ISO 时间。现在每个工具的 handler 在调用业务函数之前显式执行：
+
+```ts
+withToolLogging("recall", async (input) => {
+  const { createdAtFrom, createdAtTo } = normalizeCreatedAtFilters(input);
+  return recallMemories(bindings, {
+    queries: input.queries,
+    createdAtFrom,
+    createdAtTo /* ... */,
+  });
+});
+```
+
+REST 接口还在用带 transform 的 schema，不受影响。MCP 层改用一份不带 transform 的原始 schema（`assetSearchPayloadRawSchema`），两边共用同一套日期规范化函数。
+
+**把参数格式写进 `.describe()` 和工具描述。** 即使 schema 完整，模型也可能传错，所以 `queries` 的描述里写明"必须是 1 到 5 个字符串的 JSON 数组，只有一个查询时也要写成数组，不要传裸字符串"，并给了示例。
+
+另外加了回归测试，走真实的 SDK `listTools` 路径，断言 `recall` 的 `inputSchema.properties.queries` 类型是 `array`、`maxItems` 是 5、`required` 含 `queries`；`search_assets`、`search_assets_for_context`、`list_assets` 三个工具的 `properties` 不能为空。
+
+## 验证结果
+
+提交里加入的回归测试覆盖了上面的断言，提交说明没有记录测试的运行结果。下面是本地单独做的复现，不依赖原项目代码：
+
+环境是 Node.js v24.22.1、`@modelcontextprotocol/sdk` 1.29.0、`zod` 4.4.3，与该提交时锁文件里的 SDK 和 Zod 版本一致。用内存传输把一个客户端接到服务端，注册同一个入参的五种写法，再调用 `listTools()`：
+
+```ts
+const base = z.object({
+  queries: z.array(z.string()).min(1).max(5),
+  limit: z.number().optional(),
+});
+// plain / superRefine / extend+superRefine / transform / and 五种写法
+```
+
+`plain`、`superRefine`、`extend + superRefine` 三种都返回完整的 schema，`queries` 带有 `minItems: 1`、`maxItems: 5`、`type: "array"`，`required` 为 `["queries"]`。`transform` 和 `and` 两种返回：
+
+```json
+{ "type": "object", "properties": {} }
+```
+
+用 `{ queries: "annual income" }` 分别调用 `plain` 和 `transform` 两个工具，两者的响应都是 MCP error -32602，信息里有 `Invalid input: expected array, received string`，说明校验用的是原 schema，与提交说明里的报错一致。
+
+只验证了这一个 SDK 和 Zod 的组合。更高或更低版本的 SDK 对 pipe 类型的处理方式没有测过，升级后如果仍要在入参 schema 上用 `.transform()`，需要自己检查 `tools/list` 的输出。
+
+## 参考资料
+
+- [MCP 规范：Tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)：工具用 JSON Schema 定义 `inputSchema`
+- [Zod 文档：JSON Schema](https://zod.dev/json-schema)
+- [Zod 文档：API](https://zod.dev/api)
+- [MCP TypeScript SDK 仓库](https://github.com/modelcontextprotocol/typescript-sdk)

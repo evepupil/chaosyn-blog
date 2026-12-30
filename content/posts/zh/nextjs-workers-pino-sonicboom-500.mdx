@@ -1,0 +1,118 @@
+---
+title: "Next.js 部署到 Cloudflare Workers 后请求报 500，堆栈指向 Pino 的 SonicBoom，改用 console 日志解决"
+description: "Next.js 经 OpenNext 部署到 Cloudflare Workers，构建和 dry-run 都通过，线上首个健康检查却失败，堆栈含 SonicBoom、node:fs.write。Pino 默认往 stdout 的文件描述符写日志；改用 console 日志并移除 pino 后恢复。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+  - "Node.js"
+draft: true
+pinned: false
+translationKey: "nextjs-workers-pino-sonicboom-500"
+---
+
+一个 Next.js 项目用 OpenNext 部署到 Cloudflare Workers，`cf:build` 和 `wrangler deploy --dry-run` 都通过，但线上第一次健康检查请求就失败，Workers Logs 里的运行时堆栈含 `SonicBoom`、`node:fs.write` 和 `validateWriteArgs`。这些名字都来自日志库 Pino。Pino 默认通过 SonicBoom 向标准输出的文件描述符写日志，Workers 的 `node:fs` 是一个虚拟文件系统，只提供 `/bundle`、`/tmp` 和少数设备文件，没有可写的标准输出描述符。把 Cloudflare 目标的日志换成直接调用 `console` 的实现并移除 `pino` 依赖后，线上请求恢复正常。
+
+## 问题详情
+
+项目是 NextDevTpl 的生成器输出。生成器可以为同一份模板生成 Node.js、Docker 和 Cloudflare 等不同部署目标，Cloudflare 目标使用 OpenNext 适配器和 Wrangler。相关版本取自当时的 `package.json` 和 `wrangler.jsonc`：
+
+| 项目                     | 版本或配置                                      |
+| ------------------------ | ----------------------------------------------- |
+| Next.js                  | 16.2.11                                         |
+| `@opennextjs/cloudflare` | 1.20.2                                          |
+| Wrangler                 | 4.113.0                                         |
+| `pino`                   | ^10.3.0                                         |
+| `compatibility_date`     | 2026-07-24                                      |
+| `compatibility_flags`    | `nodejs_compat`、`global_fetch_strictly_public` |
+
+部署前的检查全部通过：安装依赖、OpenNext 构建和 `wrangler deploy --dry-run` 都没有报错。部署后的第一次线上健康检查失败，请求返回 500，Workers Logs 的第一条运行时堆栈里出现 `SonicBoom`、`node:fs.write` 和 `validateWriteArgs`。
+
+当时没有保存完整的报错原文，本文只能引用堆栈里的这三个关键字。它们足够定位到日志库，下文的原因分析也只依据这些关键字、Pino 官方文档和 Cloudflare 官方文档。
+
+## 排查与原因
+
+### 构建阶段看不到这个问题
+
+`wrangler deploy --dry-run` 只检查配置并打包，不会处理请求，也就不会执行任何一次日志写入。写入发生在线上第一个请求调用 `logger.info()` 之类的方法时，这类问题只能在 Workers 运行时里暴露。
+
+### Pino 默认往文件描述符 1 写
+
+项目原来的日志模块在生产环境里直接调用 `pino(baseOptions)`，开发环境则通过 `pino-pretty` 美化输出：
+
+```ts
+// 生产环境：结构化 JSON 输出到 stdout
+return pino(baseOptions);
+```
+
+Pino 官方文档说明，没有指定目标时，`pino.destination` 使用 `process.stdout.fd`（即 1）作为文件描述符，并且这个目标基于 `sonic-boom` 实现。SonicBoom 通过 `node:fs` 的写入方法把数据写到这个描述符，堆栈里的 `SonicBoom` 和 `node:fs.write` 对应这条路径。
+
+### Workers 的 node:fs 里没有标准输出
+
+`compatibility_date` 在 2025-09-01 之后且开启 `nodejs_compat` 时，Workers 默认提供 `node:fs`，因此 `import "node:fs"` 本身不会失败。Cloudflare 文档描述的虚拟文件系统初始只有三部分：
+
+- `/bundle`：Worker 打包进来的模块，只读；
+- `/tmp`：可写的临时目录，内容只在当前请求内有效；
+- `/dev`：`null`、`random`、`full`、`zero` 四个字符设备。
+
+标准输出走另一条路径：`process.stdout` 和 `process.stderr` 被实现为非 TTY 的可写流，输出会进入普通日志，并带上 `stdout:`、`stderr:` 前缀。也就是说，文档里能写日志的两个入口是 `process.stdout` 和 `console`，向文件描述符 1 调用 `fs.write` 不在其中。
+
+根据这些资料可以推断：SonicBoom 对描述符 1 的写入在 `node:fs` 的参数校验阶段失败，请求随之抛出异常。这是依据堆栈关键字和文档得出的推断，没有在 Workers 里单独抓取过被拒绝的具体原因。
+
+### 为什么选择移除 Pino
+
+Cloudflare 文档说明 `console` 输出会进入 Workers Logs，对象参数会作为结构化字段保存。项目的 `wrangler.jsonc` 已开启 `observability.logs`。对 Cloudflare 目标来说，日志直接交给 `console` 就能进入同一个采集通道，不再需要一个依赖文件描述符的日志库。
+
+## 解决办法
+
+生成器对 Cloudflare 目标做了三件事：
+
+1. 把 `cloudflare/templates/logger.ts` 写入生成项目的 `src/lib/logger/index.ts`，替换原来基于 Pino 的实现；
+2. 从生成项目的 `package.json` 删除 `pino` 和 `pino-pretty`；
+3. 在兼容性结构检查里断言：生成结果不再含这两个依赖，logger 源码不再包含 `from "pino"`，并且包含 `console[` 调用。
+
+替换后的日志实现保留了原来的调用方式，包括 `child(context)` 和 `logger.info({ ... }, "message")` 这种「对象在前、消息在后」的参数顺序。核心只有一张级别到 `console` 方法的映射和一个写入函数，下面是精简后的摘录：
+
+```ts
+const CONSOLE_METHODS = {
+  debug: "debug",
+  error: "error",
+  fatal: "error",
+  info: "log",
+  warn: "warn",
+} as const;
+
+function writeLog(level, context, dataOrMessage, message) {
+  const data =
+    typeof dataOrMessage === "string"
+      ? context
+      : { ...context, ...dataOrMessage };
+  const text = typeof dataOrMessage === "string" ? dataOrMessage : message;
+  const details = Object.keys(data).length > 0 ? data : undefined;
+  const output = console[CONSOLE_METHODS[level]];
+
+  if (text && details) output(text, details);
+  else if (text) output(text);
+  else if (details) output(details);
+}
+```
+
+`fatal` 映射到 `console.error`，错误级别的日志因此仍然落在 Workers Logs 的错误级别里。
+
+这个方案有明确代价：它不做级别过滤，所有级别的调用都会输出；输出也不再是 Pino 的单行 JSON，而是 `console` 的文本加对象参数，下游如果依赖原来的 JSON 行格式需要另行适配。
+
+## 验证结果
+
+- 新增的单元测试 `cloudflare-logger.test.ts` 有两条用例：子 logger 的上下文和调用参数合并后通过 `console.log` 输出；失败的 API 响应走 `console.error`。测试通过替换 `console` 方法检查参数，没有运行在 Workers 运行时里。
+- 兼容性结构检查对 Cloudflare 目标断言上面三条生成结果约束。
+- 重新生成项目并部署到临时自定义域名后，仓库文档记录：Worker 启动时间 26 ms；首页返回 HTTP 200；认证 session 接口和 `/api/health` 均返回 HTTP 200；健康报告里的配置、应用和数据库检查全部为 `pass`。验证结束后，临时域名、Worker 和相关资源已经删除。
+
+验证的边界：线上结果来自仓库文档里的记录，没有自动化测试在 Workers 运行时里执行日志代码；也没有对比换用 Pino 其他输出方式（例如自定义目标流）是否可行，本文的修复是直接移除。
+
+## 参考资料
+
+- [Cloudflare Workers：Node.js fs 模块（虚拟文件系统）](https://developers.cloudflare.com/workers/runtime-apis/nodejs/fs/)
+- [Cloudflare Workers：Node.js process 模块（stdout 与 stderr）](https://developers.cloudflare.com/workers/runtime-apis/nodejs/process/)
+- [Cloudflare Workers：Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+- [Pino API：`pino.destination`](https://github.com/pinojs/pino/blob/main/docs/api.md)

@@ -1,0 +1,121 @@
+---
+title: "Cloudflare Workers 上用 Drizzle 连 Neon 做事务，改成每次请求内新建并关闭连接池"
+description: "Workers 上的 Next.js 项目用 Drizzle 连 Neon，余额扣减事务先因 HTTP 驱动不支持而失败，换成模块级 WebSocket 连接池后又被生产日志确认跨请求复用 I/O。处理方式是普通查询走 HTTP，事务在请求内新建并关闭连接池。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+  - "serverless"
+draft: true
+pinned: false
+translationKey: "cloudflare-workers-neon-transaction-cross-request-io"
+---
+
+一个部署在 Cloudflare Workers 上的 Next.js 项目，用 Drizzle ORM 连接 Neon 的 Postgres。扣减账户余额的代码需要事务，用 `drizzle-orm/neon-http` 时事务无法执行；换成 `drizzle-orm/neon-serverless` 并在模块顶层创建连接池后，生产日志又显示 WebSocket 连接被不同的 Worker 请求复用。
+
+最终的写法是：普通查询继续用 HTTP 驱动，需要事务时在当前请求内新建 WebSocket 连接池，事务结束后关闭。这条排查链发生在一个晚上之内，原始报错没有保留，文中的报错措辞只引用官方文档。
+
+## 问题详情
+
+环境来自仓库当时的依赖声明：Next.js 16.2.11、`@opennextjs/cloudflare` 1.20.2、`drizzle-orm` 0.45.1、`@neondatabase/serverless` ^1.0.2，部署目标是 Cloudflare Workers。
+
+需要事务的是一段扣减余额的逻辑，在同一个事务里按顺序做三件事：用 `SELECT ... FOR UPDATE` 锁住余额行，根据读到的余额和批次决定扣多少，再更新批次并写入流水。第一版数据库入口是：
+
+```ts
+import { neon } from "@neondatabase/serverless";
+import { drizzle } from "drizzle-orm/neon-http";
+
+export const db = drizzle(neon(databaseUrl), { schema });
+```
+
+业务代码调用 `db.transaction(...)` 时，这个驱动无法完成事务，扣减流程停在这一步。把驱动换成 `neon-serverless` 后事务可以开始，但上线后又出现第二个问题：生产日志里记录的现象是，模块级的连接池被不同的 Worker 请求复用了 I/O 对象。仓库的设计文档只留下这句结论，没有留下报错原文。
+
+## 排查与原因
+
+### HTTP 驱动不支持这种事务
+
+Neon 的 serverless 驱动有两种连接方式。官方文档说明，`neon()` 走 HTTP，适合单条查询和非交互式事务；只有需要交互式事务、会话状态或 `node-postgres` 兼容性时，才应该换到 `Pool` 或 `Client` 的 WebSocket 方式。Drizzle 的文档也是同样的划分：HTTP 方式只支持非交互式事务（`db.batch()`），交互式事务要用 WebSocket 方式。
+
+“非交互式”指所有语句在发出前就已确定。这里的扣减逻辑要先读出余额再决定后续写什么，属于交互式事务，`db.batch()` 也替代不了。本地安装的 `drizzle-orm` 0.45.1 里，`neon-http` 会话的 `transaction` 方法直接抛出：
+
+```text
+Error: No transactions support in neon-http driver
+```
+
+这条文字来自依赖源码，是调用 `db.transaction()` 时该驱动的行为；当晚实际看到的报错没有记录，不能确认完全一致。
+
+### 模块级 WebSocket 连接池会跨请求复用
+
+第一次修复把入口改成：
+
+```ts
+import { drizzle } from "drizzle-orm/neon-serverless";
+
+export const db = drizzle(databaseUrl, { schema });
+```
+
+传字符串的 `drizzle(url)` 在依赖源码里会直接 `new Pool(...)`。写在模块顶层，就意味着所有请求共用这一个池，池里保留的空闲 WebSocket 连接会被后续请求取用。Neon 文档对 Cloudflare Workers 这类边缘运行时有明确要求：WebSocket 连接不能活过单个请求，`Pool` 或 `Client` 必须在同一个请求处理函数里连接、使用并关闭，不要在请求外创建，也不要在一个请求里创建后给另一个请求用。
+
+Cloudflare 的错误文档从另一侧解释了限制：在一个请求处理函数里创建的 I/O 对象（流、请求/响应体等），不能被另一个请求的处理函数访问，否则会抛出 `Cannot perform I/O on behalf of a different request`。官方示例是把 `Response` 缓存在全局变量里，第二个请求再用。模块级连接池里的 WebSocket 是同类对象。
+
+仓库记录只写到“生产日志确认全局连接池会跨 Worker 请求复用 I/O”，没有保留当时的错误文本。上面两段官方说明解释了这类故障的机制，但不等于当时日志的原文。
+
+### 附带：Secret 里的 BOM 先挡住了后面的问题
+
+同一个晚上，调用上游接口的 Secret 值前面还带着不可见的 UTF-8 BOM（`U+FEFF`），请求头里的 `Authorization` 被上游拒绝，请求根本走不到扣减这一步。修复是读取运行时配置时用 `value.replace(/^\uFEFF/, "").trim()` 清理，并在单元测试里用带 BOM 的假密钥覆盖。BOM 从哪里带进去的，仓库没有记录。清理之后请求才走到扣减环节，暴露出事务驱动的两个问题。
+
+## 解决办法
+
+数据库入口同时导出两种访问方式：普通查询用 HTTP 驱动，事务用一个包装函数，每次调用都新建连接池：
+
+```ts
+import { neon } from "@neondatabase/serverless";
+import { drizzle as drizzleHttp } from "drizzle-orm/neon-http";
+import { drizzle as drizzleServerless } from "drizzle-orm/neon-serverless";
+
+const sql = neon(databaseUrl);
+export const db = drizzleHttp(sql, { schema });
+
+function createTransactionalDb() {
+  return drizzleServerless(databaseUrl, { schema });
+}
+
+type TransactionClient = Parameters<
+  Parameters<ReturnType<typeof createTransactionalDb>["transaction"]>[0]
+>[0];
+
+export async function withDbTransaction<TResult>(
+  callback: (tx: TransactionClient) => Promise<TResult>,
+): Promise<TResult> {
+  const transactionDb = createTransactionalDb();
+  try {
+    return await transactionDb.transaction(callback);
+  } finally {
+    await transactionDb.$client.end();
+  }
+}
+```
+
+- 普通读写保持 HTTP：没有模块级的 WebSocket，不受跨请求限制，也省掉握手。
+- 事务函数内部创建连接池：WebSocket 的生命周期被限定在调用它的那个请求里。
+- `finally` 里 `end()`：Neon 文档要求在请求结束前关闭，否则会占用可用连接。
+- 5 个文件里原来调用 `db.transaction()` 的位置，全部改成 `withDbTransaction`。
+
+这种写法让每次事务多一次 WebSocket 握手，额外延迟没有测量过。Neon 文档提到的另一个方向是通过 Cloudflare Hyperdrive 使用原生 `pg`，本次没有尝试。
+
+## 验证结果
+
+修复部署后，设计文档分两次记录了生产环境的验证（第一次是单个请求，第二次补了另外两种输入和重复请求）：
+
+- 一次真实的成功请求，余额只减少了一个单位。
+- 另外两种输入类型的真实请求同样成功。
+- 重复提交同一个请求 ID 时，不会重复扣减。
+
+这些是部署后在线上手动完成的验收，结论来自项目文档的记录，当时没有对应的自动化测试。仓库里也没有为 `withDbTransaction` 写单元测试，Workers 的跨请求限制无法靠本地单元测试复现。没有做并发压力测试，因此“并发请求不再互相影响”没有直接的数据支撑，只有上述顺序验收和官方文档的机制说明。
+
+## 参考资料
+
+- [Neon serverless driver：HTTP 与 WebSocket 的选择、边缘运行时中的 Pool 与 Client](https://neon.com/docs/serverless/serverless-driver)
+- [Drizzle ORM：连接 Neon（HTTP、WebSocket、TCP 的适用场景）](https://orm.drizzle.team/docs/connect-neon)
+- [Cloudflare Workers 错误：Cannot perform I/O on behalf of a different request](https://developers.cloudflare.com/workers/observability/errors/#cannot-perform-io-on-behalf-of-a-different-request)

@@ -1,0 +1,97 @@
+---
+title: "R2 目录列表只显示前 1000 项，超过的文件从界面消失，按 truncated 和 cursor 翻页可以解决"
+description: "基于 Workers 和 R2 的个人网盘里，直接子项超过 1000 的文件夹只显示前 1000 项，其余对象仍在 R2 却从界面消失。原因是 list 单次最多返回 1000 条，代码没检查 truncated。服务端透出 cursor，前端按页拉取并防止串目录。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+draft: true
+pinned: false
+translationKey: "r2-list-1000-truncated-missing-files"
+---
+
+一个基于 Cloudflare Workers 和 R2 的个人网盘，文件夹里的直接子项超过 1000 个时，网页列表和公开分享页只显示前 1000 项，其余文件看不到、点不到，对象实际仍在 R2 里。没有任何报错，从界面上看与文件丢失无法区分。原因是 R2 的 `list` 单次最多返回 1000 条，代码只调用一次，也没有检查返回的 `truncated`。
+
+处理方式是服务端每次只返回一页并把 `cursor` 透出，前端沿着游标拉完剩余页，同时限制页数、丢弃切换目录后迟到的页。
+
+## 问题详情
+
+目录视图用下面这种方式列出一层内容（简化后的写法，实际的 `limit` 来自环境配置，默认 1000），文件在 `objects`，子文件夹在 `delimitedPrefixes`：
+
+```ts
+const list = await bucket.list({ prefix, delimiter: "/", limit: 1000 });
+```
+
+后台目录列表和公开分享视图各调用一次，之后直接渲染。直接子项（文件加子文件夹）超过 1000 个的目录，页面上只有前 1000 个，后面的在 R2 里存在，在界面上不存在。因为没有错误、没有提示，用户只会觉得文件不见了。
+
+## 排查与原因
+
+### R2 的 list 会截断，并且要求用 truncated 判断是否结束
+
+R2 Workers API 文档对 `list` 的说明有三点：`limit` 默认 1000，最大也是 1000；返回条数可能少于 `limit`（文档写明为了降低 Worker 的内存压力可能少返回，请求 `include` 元数据时也一样）；应该用返回的 `truncated` 判断是否还有数据，并用 `cursor` 取下一页，不要拿返回数量和 `limit` 比较。
+
+旧代码一次调用就用，没有读 `truncated`。目录小的时候一次返回全部，问题不会出现；目录一旦超过 1000，多出来的部分就被静默截掉。
+
+### 文件和子文件夹共用同一个 limit
+
+写这篇文章时，用仓库依赖里的 Miniflare 4.20260317.0（本地模拟 R2）做了一次对照：
+
+```text
+A: 1500 files, default limit -> objects: 1000 truncated: true cursor: string
+B: 700 files + 700 folders -> objects: 300 delimitedPrefixes: 700 truncated: true
+A drained: 1500 objects in 2 pages
+```
+
+A 组 1500 个文件，默认 `limit` 返回 1000 个并带 `truncated: true`。B 组 700 个文件加 700 个子文件夹，返回的是 300 个文件加 700 个子文件夹，加起来正好 1000，说明使用 `delimiter` 时 `limit` 把文件和子文件夹合在一起计数。这是本地模拟的结果，没有在真实 R2 上复测；我读到的官方文档段落里没有说明 `limit` 是否同时计入子文件夹，只确认上限为 1000。
+
+所以“超过 1000 个文件”并不是触发条件，文件加子文件夹的总数超过 1000 就会截断。
+
+## 解决办法
+
+### 服务端：每次只返回一页，并透出游标
+
+`listDirectory` 和公开分享视图都接受 `cursor`，返回 `{ cursor, truncated }`；接口 `GET /api/list` 增加 `cursor`、`limit` 参数，分享接口增加 `cursor`。页大小统一由 `resolveListPageSize` 计算，调用方传入的值或环境配置都被压回 1000。示意写法：
+
+```ts
+const page = await bucket.list({ prefix, delimiter: "/", limit, cursor });
+return {
+  folders: page.delimitedPrefixes,
+  files: page.objects,
+  cursor: page.truncated ? page.cursor : null,
+};
+```
+
+服务端刻意不做“一次拉完整个目录”，避免超大目录把单个请求拖垮，翻到哪里由调用方决定。
+
+### 前端：沿游标拉完，并防止串目录
+
+新增 `collectPages`：拿到第一页后沿着游标把剩余页拉完并合并。核心循环是：
+
+```ts
+while (value.cursor && pagesLoaded < maxPages) {
+  if (isStale()) return { value, pagesLoaded, capped: false, stale: true };
+  const next = await options.fetchNext(value.cursor);
+  if (isStale()) return { value, pagesLoaded, capped: false, stale: true };
+  value = options.merge(value, next);
+  pagesLoaded += 1;
+}
+```
+
+- 页数上限默认 20 页，约两万项。触顶后在状态栏说明只载入了前 N 项，不假装已经显示完整。
+- 每次切换目录，加载代次计数加一；`isStale()` 发现已经切走就立即停手并整体丢弃结果。否则上一个目录迟到的页会混进新目录的列表。
+- 第一页到手就渲染，保住打开目录的速度；剩余页在后台补齐后整体重绘一次，避免每页重建一次 DOM。
+
+## 验证结果
+
+提交说明记录新增了仓库里的第一批服务端单元测试，加上分页收集的测试，测试总数从 7 个增加到 24 个：
+
+- `listDirectory`：列完时 `cursor` 为 `null`；还有下一页时透出 R2 的游标；带游标调用时把游标传给 R2；过滤掉文件夹占位标记、目录自身和回收站前缀；页大小传给 R2。
+- `resolveListPageSize`：默认用平台上限，采用环境配置，调用方优先，超过 1000 压回，非法值回退。
+- `collectPages`：单页短路、多页按顺序合并、页数上限、切目录后丢弃结果。
+
+验证边界：服务端测试用的是自写的假 bucket，按下标返回预设的页，测试注释写明只验证游标透传和过滤逻辑，不复刻 R2 的排序细节。仓库里没有在真实 R2 上建立超过 1000 项目录后复测的记录。上面的 Miniflare 对照是本地模拟，只佐证 `limit` 与 `truncated` 的行为。另外设计文档提到，超过约 500 行的列表前端仍是全量渲染，大目录的渲染性能没有处理。
+
+## 参考资料
+
+- [Cloudflare R2 Workers API：list、R2ListOptions 与 truncated](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)

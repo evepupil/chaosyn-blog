@@ -1,0 +1,97 @@
+---
+title: "Files beyond the first 1000 vanished from a folder listing on R2, fixed by paging with truncated and cursor"
+description: "In a Workers and R2 file browser, folders over 1000 children showed only the first 1000; the rest stayed in R2 but vanished from the UI. list returns at most 1000 entries and truncated was never checked. The fix: expose cursor and page."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+draft: true
+pinned: false
+translationKey: "r2-list-1000-truncated-missing-files"
+---
+
+In a personal file browser built on Cloudflare Workers and R2, a folder with more than 1000 direct children showed only the first 1000 items in both the admin view and the public share page. The remaining objects were still in R2, but they could not be seen or clicked. There was no error, and from the UI it looked exactly like data loss. R2's `list` returns at most 1000 entries per call, and the code called it once without checking `truncated`.
+
+The fix returns one page per server call and exposes the `cursor`; the client follows the cursor to fetch the remaining pages, caps the number of pages, and discards pages that arrive after the user has switched folders.
+
+## Problem details
+
+The directory view lists one level with a call like this (simplified; the real `limit` came from an environment setting that defaults to 1000), where files come back in `objects` and subfolders in `delimitedPrefixes`:
+
+```ts
+const list = await bucket.list({ prefix, delimiter: "/", limit: 1000 });
+```
+
+The admin listing and the public share view each made this call once and rendered the result. A folder whose direct children (files plus subfolders) exceeded 1000 showed only the first 1000 on the page. The rest existed in R2 and did not exist in the UI. With no error and no hint, a user could only conclude that files had disappeared.
+
+## Investigation and cause
+
+### R2 list truncates and expects truncated to decide the end
+
+The R2 Workers API documentation says three things about `list`: `limit` defaults to 1000 and its maximum is also 1000; the number returned can be smaller than `limit` (the documentation says it may return fewer to reduce memory pressure in the Worker, and the same applies when `include` requests metadata); and the `truncated` property, not a comparison between the returned count and `limit`, tells you whether more data remains, with `cursor` fetching the next page.
+
+The old code used the first response as is and never read `truncated`. With a small folder everything came back in one call, so nothing looked wrong; once a folder passed 1000, the excess was silently cut.
+
+### Files and subfolders share the same limit
+
+While writing this article, a comparison was run with Miniflare 4.20260317.0 from the repository's dependencies (a local R2 simulation):
+
+```text
+A: 1500 files, default limit -> objects: 1000 truncated: true cursor: string
+B: 700 files + 700 folders -> objects: 300 delimitedPrefixes: 700 truncated: true
+A drained: 1500 objects in 2 pages
+```
+
+Group A had 1500 files, and the default `limit` returned 1000 with `truncated: true`. Group B had 700 files and 700 subfolders, and the call returned 300 files plus 700 subfolders, exactly 1000 in total. With `delimiter`, `limit` therefore counts files and subfolders together. This comes from a local simulation and was not rechecked on real R2; the passages of the official documentation that were read do not say whether `limit` also counts subfolders, only that the maximum is 1000.
+
+The trigger is therefore not "more than 1000 files": files plus subfolders above 1000 is enough.
+
+## Solution
+
+### Server: return one page and expose the cursor
+
+`listDirectory` and the public share view accept a `cursor` and return `{ cursor, truncated }`. `GET /api/list` gains `cursor` and `limit` parameters, and the share endpoint gains `cursor`. Page size is computed in `resolveListPageSize`, which clamps both a caller-supplied value and the environment setting to 1000. A sketch:
+
+```ts
+const page = await bucket.list({ prefix, delimiter: "/", limit, cursor });
+return {
+  folders: page.delimitedPrefixes,
+  files: page.objects,
+  cursor: page.truncated ? page.cursor : null,
+};
+```
+
+The server deliberately does not drain the whole directory in one request, so a huge folder cannot overload a single call; the caller decides how far to page.
+
+### Client: follow the cursor and avoid mixing folders
+
+A new `collectPages` helper takes the first page, follows the cursor to fetch the remaining pages, and merges them. The core loop:
+
+```ts
+while (value.cursor && pagesLoaded < maxPages) {
+  if (isStale()) return { value, pagesLoaded, capped: false, stale: true };
+  const next = await options.fetchNext(value.cursor);
+  if (isStale()) return { value, pagesLoaded, capped: false, stale: true };
+  value = options.merge(value, next);
+  pagesLoaded += 1;
+}
+```
+
+- The page cap defaults to 20 pages, about 20,000 items. When it is hit, the status bar says only the first N items were loaded instead of implying the list is complete.
+- Every folder switch increments a load-generation counter; when `isStale()` sees that the user has moved on, the helper stops and the whole result is discarded. Otherwise late pages from the previous folder would leak into the new folder's list.
+- The first page renders as soon as it arrives to keep folders opening quickly; the remaining pages are fetched in the background and the merged result repaints once, instead of rebuilding the DOM per page.
+
+## Verification
+
+The commit message records the first server-side unit tests in the repository plus tests for the paging helper, taking the total from 7 to 24:
+
+- `listDirectory`: `cursor` is `null` when the listing is complete; R2's cursor is exposed when more pages exist; a supplied cursor is passed to R2 and later pages are read; folder markers, the directory itself, and the trash prefix are filtered out; the page size is passed to R2.
+- `resolveListPageSize`: platform maximum by default, the environment setting when present, caller value taking priority, values above 1000 clamped, invalid values falling back.
+- `collectPages`: single-page short-circuit, multiple pages merged in order, the page cap, and discarding results after a folder switch.
+
+Boundary: the server tests use a hand-written fake bucket that returns preset pages by index, and the test comment says it checks only cursor pass-through and filtering, not R2's ordering details. The repository has no record of re-testing on real R2 with a folder above 1000 entries. The Miniflare comparison above is a local simulation and only supports the behavior of `limit` and `truncated`. The design document also notes that lists above roughly 500 rows are still rendered in full on the client, so rendering performance for huge folders was not addressed.
+
+## References
+
+- [Cloudflare R2 Workers API: list, R2ListOptions, and truncated](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)

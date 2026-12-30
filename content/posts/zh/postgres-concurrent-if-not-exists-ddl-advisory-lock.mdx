@@ -1,0 +1,84 @@
+---
+title: "多个服务同时启动建表，PostgreSQL 报 tuple concurrently updated 的解决办法"
+description: "两个服务共用一个 PostgreSQL，启动时各自执行 CREATE TABLE IF NOT EXISTS，同时启动会撞上 tuple concurrently updated 或 pg_type 重复错误，审计写入被标记为损坏。把初始化放进事务并先取 pg_advisory_xact_lock，让各方轮流执行可以解决。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "PostgreSQL"
+  - "Docker"
+draft: true
+pinned: false
+translationKey: "postgres-concurrent-if-not-exists-ddl-advisory-lock"
+---
+
+一个 Node.js 代理服务和它的管理台共用同一个 PostgreSQL 库，两边启动时都会执行 `CREATE TABLE IF NOT EXISTS` 和 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。用 `docker compose up -d` 把两个服务同时拉起来时，初始化会报 `tuple concurrently updated` 或 `pg_type` 重复的错误，审计写入端因此被标记为损坏，事件被静默丢弃，新加的列也没有建出来。`IF NOT EXISTS` 只保证「表已经存在时不报错」，不保证两个会话同时执行时不冲突。把每段初始化放进一个事务，事务开头先取同一个 `pg_advisory_xact_lock`，各方就会排队执行，问题消失。
+
+## 问题详情
+
+这套系统有两个独立进程：一个转发请求并写审计事件的代理，一个读取审计数据的管理台。它们连同一个 PostgreSQL 库，启动时各自调用一遍建表函数。函数里是一串幂等的语句：
+
+```sql
+CREATE TABLE IF NOT EXISTS audit_events (...);
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS actor_user text;
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events (ts);
+```
+
+单独启动任何一个服务都没有问题。两个服务用 `docker compose up -d proxy console` 同时启动时，两边的建表函数几乎同时到达数据库，其中一个会收到 PostgreSQL 的错误。提交说明里记录的现象有两种：`tuple concurrently updated`，以及一条 `pg_type` 重复的错误。
+
+后果比启动报错更隐蔽。审计写入组件把初始化失败当成自己不可用，之后写入的审计事件被静默丢弃。这次是在上线「给审计事件记录操作人」的功能时发现的：新增的几列一直没有出现在表里，才顺藤摸瓜查到初始化冲突。
+
+## 排查与原因
+
+`CREATE TABLE IF NOT EXISTS` 的语义，PostgreSQL 文档只写了一句：如果同名关系已经存在，不报错，只发一条通知；并且不保证已存在的关系和要创建的一样。文档没有承诺两个会话同时执行同一条语句时的行为。
+
+两个会话同时执行时，各自检查「表是否存在」，都看到不存在，于是都进入创建流程，向系统目录写入同一张表的记录。后写入的一方撞上先写入的一方，以系统目录错误的形式失败，`tuple concurrently updated` 和 `pg_type` 重复都属于这一类。`ADD COLUMN IF NOT EXISTS` 同样是先检查再修改，存在相同的窗口。具体报哪一条错误，取决于两个会话在哪个语句上交错，所以每次启动的结果并不固定。
+
+上面「检查与创建之间没有锁覆盖」是根据文档措辞和报错形式做出的判断。提交说明只确认了两个会话竞争同一条 DDL 会出现这两类错误，没有展开系统目录内部的写入顺序。
+
+## 解决办法
+
+PostgreSQL 的 advisory lock（咨询锁）是应用自己约定含义的锁：数据库只负责让持锁方互斥，锁对应什么资源由应用决定。事务级的 `pg_advisory_xact_lock(key)` 在事务提交或回滚时自动释放，不需要手动解锁。
+
+做法是让所有会执行初始化的调用方用同一个固定的 key，在事务开头取锁，再执行原来的 DDL：
+
+```ts
+// 所有初始化调用方共用同一个固定 key
+const SCHEMA_LOCK_KEY = 4021975318;
+
+export async function ensureSchema(db: Db): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(${SCHEMA_LOCK_KEY}::bigint)`,
+    );
+    await tx.execute(sql`CREATE TABLE IF NOT EXISTS audit_events (...)`);
+    await tx.execute(
+      sql`ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS actor_user text`,
+    );
+    await tx.execute(
+      sql`CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events (ts)`,
+    );
+  });
+}
+```
+
+这样处理后，先到的一方持锁执行 DDL，后到的一方卡在取锁这一步。先到的一方提交后锁释放，后到的一方再执行同样的语句，此时表和列都已经存在，`IF NOT EXISTS` 把它们变成空操作。DDL 本身保持幂等，所以已有数据的老环境升级时也走同一条路径。
+
+几个使用时需要注意的地方：
+
+- 所有会碰这些表的初始化函数必须用同一个 key。这个项目里有两个函数（审计表和策略表），都加了同一把锁。漏掉一个，漏掉的那个仍会和别人冲突。
+- 锁是应用约定的，数据库不强制。同一个库里如果有别的代码也用咨询锁，key 不能重复。
+- 事务内任何一条语句失败，整个事务回滚，锁随之释放，其他等待方可以继续。
+- 如果服务数量更多，或者初始化很慢，另一种做法是把迁移拆成独立的一次性步骤，先于应用服务执行。本文的做法适合「每个服务启动时自己保证表存在」这种已有结构。
+
+## 验证结果
+
+提交说明记录了在一台部署服务器上的验证：全新启动一次，初始化没有报错；新增的操作人列都已存在；用真实的上游数据库做了一次端到端的操作人归属，链路正常。
+
+没有记录的内容：这次提交没有加自动化测试，也没有在本地用并发会话复现过报错。写本文时本机没有 PostgreSQL，所以文中的错误现象来自提交说明，没有重新跑出来。「修复后同时启动不再冲突」这一结论，证据是服务器上的一次干净启动，不是多次并发压测的统计。
+
+## 参考资料
+
+- [PostgreSQL 文档：CREATE TABLE，IF NOT EXISTS 的说明](https://www.postgresql.org/docs/current/sql-createtable.html)
+- [PostgreSQL 文档：Advisory Locks（13.3.5）](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS)
+- [PostgreSQL 文档：Advisory Lock Functions](https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)

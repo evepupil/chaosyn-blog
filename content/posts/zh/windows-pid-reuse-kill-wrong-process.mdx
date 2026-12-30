@@ -1,0 +1,120 @@
+---
+title: "Windows 进程号被复用，守护服务重启后误杀了无关进程的解决办法"
+description: "守护服务重启后接管旧子进程，只凭进程号和映像名 node.exe 认人，进程号被系统复用后，超时、取消时会把无关的 node 程序连同进程树一起结束。记录拿到进程号的时刻，结束前核对创建时间可以解决。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "Windows"
+  - "Node.js"
+draft: true
+pinned: false
+translationKey: "windows-pid-reuse-kill-wrong-process"
+---
+
+一个在 Windows 上托管命令行 AI 编程代理的本机守护服务，重启后会接管上次留下的、仍在运行的子进程。接管时服务手里没有进程句柄，数据库里只存了进程号，认人靠"进程号加映像名"。这些子进程大多是 `node.exe`，进程号又会被 Windows 很快分给新进程，于是超时、取消和强制收尾都可能结束一个毫无关系的 node 程序及其子进程。结束或探测之前，再核对映像名和进程创建时间不晚于"拿到进程号的时刻"，就不会认错。
+
+## 问题详情
+
+守护服务启动子进程后，把进程号写进数据库的运行记录。服务重启时，运行记录里还没结束的子进程会被"接管"：服务继续读它的输出，到点判断超时，必要时取消或强制结束。
+
+接管的进程不是本次服务启动的，服务拿不到它的进程句柄，只能用数据库里的整数进程号去 `tasklist` 或 `taskkill`。修复前的核对只比较映像名。提交说明里记录了验收时的复现：把运行记录里的进程号改成一个无关 node 进程的号，再重启服务，1.9 秒后那个无关进程被结束了。
+
+被结束的不止一个进程。结束子进程用的是 `taskkill /PID <pid> /T /F`，`/T` 会把这个进程的整棵子进程树一起结束。
+
+## 排查与原因
+
+### 进程号只在进程存活期间标识它
+
+微软对 Win32_Process 的说明里写得明确：进程号会被复用，只在该进程存活期间标识它。进程退出之后，同一个号可能分给下一个新建的进程。
+
+项目的设计文档里记录了一次实测：连续启动 300 个短命的 node 进程，大约 25 次拿到了用过的进程号，最早的一次隔了 67 次启动就复用。设计文档的判断是：服务自己启动、手里还握着句柄的进程不会遇到这个问题；服务重启之后接管的进程没有句柄，只剩进程号，才会中招。
+
+### 只核对映像名挡不住
+
+这类子进程的映像名多半是 `node.exe`，而机器上随时有别的 node 进程在启动。进程号被复用给另一个 node 程序时，"映像名等于 node.exe"这个条件仍然成立。
+
+### 在本机复现
+
+写了一个独立脚本：每隔 40 毫秒启动一个存活 6 秒的 node 子进程，记下每个进程号被分配的时间，直到某个进程号第二次出现。环境是 Windows 与 Node.js v24.22.1。第 337 次启动时，进程号 64900 再次出现，距它上一次被分配过去了 13914 毫秒，上一个持有者早已退出：
+
+```text
+spawn #337: pid 64900 was handed out before, 13914 ms earlier, to a process that has since exited
+  image now: node.exe -> image-only check says it is still the old process: true
+  created 13909 ms after the recorded time -> identity check (createdAt <= recorded + 2000 ms) passes: false (query took 1227 ms)
+  naive taskkill by stored pid -> exit 0 | the new, unrelated node process is still running: NO (killed)
+```
+
+只比映像名时，新进程被当成旧进程；按进程号直接 `taskkill`，退出码是 0，新进程被结束。创建时间比记录晚了 13909 毫秒，远超 2 秒的容差，核对不通过。只跑了这一次。脚本里的"旧进程"是同一个脚本启动的，这里只是用它证明进程号会复用，并说明两种核对方式的差别。
+
+## 解决办法
+
+### 运行记录里多存"拿到进程号的时刻"
+
+真正的那个进程，创建时间一定不晚于服务拿到它进程号的时刻；进程号被复用后新建的进程，创建时间一定更晚。数据库里的运行记录因此多存一个 `spawnedAt`（数据库结构升到版本 2），与映像名合成"身份"：
+
+```ts
+interface ProcessIdentity {
+  image: string | null; // 启动时记录的映像名，如 node.exe
+  spawnedAtMs: number | null; // 拿到进程号的时刻，毫秒
+}
+
+const IDENTITY_CLOCK_TOLERANCE_MS = 2000;
+
+function matchesIdentity(
+  facts: { image: string; createdAtMs: number },
+  identity: ProcessIdentity,
+) {
+  if (
+    identity.image !== null &&
+    facts.image.toLowerCase() !== identity.image.toLowerCase()
+  ) {
+    return false;
+  }
+  if (
+    identity.spawnedAtMs !== null &&
+    facts.createdAtMs > identity.spawnedAtMs + IDENTITY_CLOCK_TOLERANCE_MS
+  ) {
+    return false;
+  }
+  return true;
+}
+```
+
+2 秒容差用来吸收"服务本机时间"和系统报告的创建时间之间的细小偏差。升级前写入的旧记录没有这个时刻，用"开始时间加 60 秒"代替：进程号只会在启动阶段的 60 秒启动超时之内写进数据库，所以真正的进程创建时间不会晚于这个时刻。
+
+### 结束和探测之前查系统，对不上就不动
+
+创建时间和映像名用 PowerShell 查 WMI 取得，一次可以查一批进程号：
+
+```powershell
+Get-CimInstance Win32_Process -Filter "ProcessId=1234 OR ProcessId=5678" |
+  ForEach-Object { "{0}|{1}|{2}" -f $_.ProcessId, $_.Name,
+    ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }
+```
+
+进程号只来自数据库里的整数，拼进命令之前先确认是正整数。同一轮事件循环里的多次查询用 `setImmediate` 合并成一次，避免接管了很多子进程时每隔几秒启动一堆 PowerShell。
+
+身份查询一次约 1.7 秒（提交说明里的数字，上面复现时测到 1227 毫秒），不能每次都查。服务自己启动、手里有句柄的进程不核对，取消可以在 0.19 秒内返回；接管的进程每 30 秒完整核对一次，每次结束之前必核对，服务启动时的核对合成一次查询。核对时查询本身出错（PowerShell 起不来、WMI 故障），记一条警告日志，退回只比映像名。
+
+另一处调整：接管的进程退出时，先把输出读完再收尾，避免漏掉它刚写完的最后一段输出。
+
+只在 Windows 上做了创建时间核对。其他平台的实现只看进程是否存在；设计文档的理由是 Linux 的进程号按顺序分配，复用慢得多，这一点没有单独验证过。
+
+## 验证结果
+
+提交说明记录的验证：
+
+- 修复前，把进程号填成一个无关 node 进程的号再重启服务，1.9 秒后它被结束；
+- 修复后，句柄在手的进程取消 0.19 秒返回；
+- 全部门禁 975 个测试通过，全仓连续跑 3 次全绿。
+
+新增的测试里有一条用真实进程：启动一个睡眠的 node 进程，用正确的身份检查 `isAlive` 为真；把身份里的 `spawnedAtMs` 设成比它真实创建时间早 10 秒，等价于"这个号现在属于一个更晚创建的进程"，此时 `isAlive` 为假，`kill` 不会动它。另有迁移测试覆盖数据库升级，以及身份核对的纯函数测试（映像名大小写、创建时间正好在容差边界上、字段为空时不核对）。
+
+提交说明没有写修复后重放"把进程号改成无关 node 进程"这个验收场景的结果，上面的 `isAlive`/`kill` 测试是对应的自动化覆盖。
+
+## 参考资料
+
+- [Microsoft Learn：Win32_Process](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process)：进程号会被复用，只在进程存活期间标识它；`CreationDate` 的含义
+- [Microsoft Learn：Process Handles and Identifiers](https://learn.microsoft.com/en-us/windows/win32/procthread/process-handles-and-identifiers)
+- [Microsoft Learn：taskkill](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill)：`/T` 结束进程树，`/F` 强制结束

@@ -1,0 +1,120 @@
+---
+title: "Fixing a Windows Daemon That Killed an Unrelated Process After a PID Was Reused"
+description: "After a restart, a daemon identified adopted child processes by PID and image name node.exe. Windows reused a PID and a timeout killed an unrelated node program. Store when the PID was obtained and check creation time before killing."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Windows"
+  - "Node.js"
+draft: true
+pinned: false
+translationKey: "windows-pid-reuse-kill-wrong-process"
+---
+
+A local daemon on Windows that hosts command-line AI coding agents adopts the child processes still running from the previous run when it restarts. After a restart it has no process handle for them, only the PID stored in its database, and it identified a process by PID plus image name. Most of these children are `node.exe`, and Windows hands out freed PIDs quickly, so a timeout, a cancel, or a forced cleanup could kill an unrelated node program together with its child processes. Before killing or probing a process, compare its image name and check that its creation time is not later than the moment the daemon obtained the PID. That stops the misidentification.
+
+## Problem details
+
+When the daemon starts a child process, it writes the PID into a run record in its database. On restart, the runs that were still unfinished are adopted: the daemon keeps reading the child's output, enforces the timeout, and cancels or force-kills it when needed.
+
+An adopted process was not started by the current daemon instance, so the daemon has no handle for it. All it can do is pass the integer PID from the database to `tasklist` or `taskkill`. Before the fix, the identity check compared only the image name. The commit message records the acceptance reproduction: put the PID of an unrelated node process into a run record, restart the daemon, and that process was killed 1.9 seconds later.
+
+More than one process died. Children are killed with `taskkill /PID <pid> /T /F`, and `/T` ends the whole child-process tree of the target.
+
+## Investigation and cause
+
+### A PID identifies a process only while it is alive
+
+Microsoft's Win32_Process documentation is explicit: process identifier numbers are reused, so they only identify a process for the lifetime of that process. Once a process exits, the same number can go to a process created later.
+
+The project's design document records a measurement: starting 300 short-lived node processes in a row got an already-used PID about 25 times, and the earliest reuse came after only 67 launches. The design document's assessment is that a process the daemon itself started and still holds a handle for is not exposed to this. A process adopted after a restart has only its PID, and that is where the misidentification happens.
+
+### Checking only the image name does not help
+
+The image name of these children is mostly `node.exe`, and other node processes are starting on the machine all the time. When a PID is reused by another node program, the condition "image name equals node.exe" still holds.
+
+### Reproduction on this machine
+
+A standalone script starts a node child that lives for six seconds every 40 ms and records when each PID was handed out, until some PID shows up a second time. It ran on Windows with Node.js v24.22.1. On the 337th launch, PID 64900 appeared again, 13914 ms after it was last handed out, and the previous holder had long since exited:
+
+```text
+spawn #337: pid 64900 was handed out before, 13914 ms earlier, to a process that has since exited
+  image now: node.exe -> image-only check says it is still the old process: true
+  created 13909 ms after the recorded time -> identity check (createdAt <= recorded + 2000 ms) passes: false (query took 1227 ms)
+  naive taskkill by stored pid -> exit 0 | the new, unrelated node process is still running: NO (killed)
+```
+
+With an image-only check, the new process looks like the old one, and `taskkill` by stored PID exits with code 0 and kills the new process. Its creation time is 13909 ms later than the record, far beyond the 2-second tolerance, so the identity check fails. This ran once. The "old process" in the script was started by the same script; it only demonstrates that PIDs get reused and shows how the two checks differ.
+
+## Solution
+
+### Store the moment the PID was obtained
+
+The real process was created no later than the moment the daemon obtained its PID. A process created after a PID is reused is always later. So the run record gets one more field, `spawnedAt` (the database schema goes to version 2), and together with the image name it forms an identity:
+
+```ts
+interface ProcessIdentity {
+  image: string | null; // image name recorded at launch, e.g. node.exe
+  spawnedAtMs: number | null; // when the PID was obtained, in milliseconds
+}
+
+const IDENTITY_CLOCK_TOLERANCE_MS = 2000;
+
+function matchesIdentity(
+  facts: { image: string; createdAtMs: number },
+  identity: ProcessIdentity,
+) {
+  if (
+    identity.image !== null &&
+    facts.image.toLowerCase() !== identity.image.toLowerCase()
+  ) {
+    return false;
+  }
+  if (
+    identity.spawnedAtMs !== null &&
+    facts.createdAtMs > identity.spawnedAtMs + IDENTITY_CLOCK_TOLERANCE_MS
+  ) {
+    return false;
+  }
+  return true;
+}
+```
+
+The 2-second tolerance absorbs small differences between the daemon's own clock and the creation time reported by the system. Records written before the upgrade have no such moment, so they use the start time plus 60 seconds: a PID is written to the database only within the 60-second launch timeout, so the real process cannot have been created later than that.
+
+### Ask the system before killing or probing, and leave the process alone on a mismatch
+
+Image name and creation time come from WMI through PowerShell, which can query a batch of PIDs at once:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "ProcessId=1234 OR ProcessId=5678" |
+  ForEach-Object { "{0}|{1}|{2}" -f $_.ProcessId, $_.Name,
+    ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }
+```
+
+The PIDs come only from integers in the database, and each one is checked to be a positive integer before it is put into the command. Lookups issued in the same event-loop turn are merged into one query with `setImmediate`, so a daemon that has adopted many children does not start a pile of PowerShell processes every few seconds.
+
+One identity query takes about 1.7 seconds according to the commit message (1227 ms in the reproduction above), so it cannot run every time. Processes the daemon started itself and holds handles for are not checked, and cancelling one returns in 0.19 seconds. Adopted processes get a full check every 30 seconds and always before being killed, and the check at daemon startup is merged into a single query. If the query itself fails (PowerShell cannot start, WMI is broken), the daemon logs a warning and falls back to comparing the image name only.
+
+One more change: when an adopted process exits, the daemon reads its remaining output before closing out the run, so the last report it just wrote is not lost.
+
+The creation-time check exists only on Windows. On other platforms the implementation just checks that the process exists; the design document's reason is that Linux assigns PIDs sequentially and reuses them much more slowly, which was not verified separately.
+
+## Verification results
+
+What the commit message records:
+
+- Before the fix, putting the PID of an unrelated node process into a record and restarting the daemon got that process killed after 1.9 seconds.
+- After the fix, cancelling a process the daemon holds a handle for returns in 0.19 seconds.
+- All 975 tests of the gate pass, and the full suite was run three times in a row, green each time.
+
+One of the added tests uses a real process. It starts a sleeping node process and checks `isAlive` with the correct identity, which is true. It then sets `spawnedAtMs` ten seconds earlier than the real creation time, which is equivalent to "this PID now belongs to a process created later". `isAlive` is then false, and `kill` does not touch the process. Other tests cover the database migration and the pure matching function (image name case, creation time exactly at the tolerance boundary, no check for null fields).
+
+The commit message does not say that the original acceptance scenario, planting the PID of an unrelated node process, was replayed after the fix; the `isAlive` and `kill` test above is the automated counterpart.
+
+## References
+
+- [Microsoft Learn: Win32_Process](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process): process identifiers are reused and identify a process only for its lifetime; the meaning of `CreationDate`
+- [Microsoft Learn: Process Handles and Identifiers](https://learn.microsoft.com/en-us/windows/win32/procthread/process-handles-and-identifiers)
+- [Microsoft Learn: taskkill](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill): `/T` ends the process tree, `/F` forces termination

@@ -1,0 +1,121 @@
+---
+title: "Fixing Neon transactions on Cloudflare Workers by creating and closing the Drizzle pool inside each request"
+description: "On Workers, a Drizzle + Neon balance transaction failed on the HTTP driver, and a module-level WebSocket pool was then reused across requests. The fix: HTTP for plain queries, a pool created and closed inside each request for transactions."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+  - "serverless"
+draft: true
+pinned: false
+translationKey: "cloudflare-workers-neon-transaction-cross-request-io"
+---
+
+A Next.js project deployed on Cloudflare Workers used Drizzle ORM to talk to Neon Postgres. Its balance-deduction code needs a transaction. With `drizzle-orm/neon-http` the transaction could not run; after switching to `drizzle-orm/neon-serverless` with a pool created at module top level, production logs showed the WebSocket connection being reused across different Worker requests.
+
+The working setup keeps plain queries on the HTTP driver and creates a WebSocket pool inside the current request only when a transaction is needed, then closes it afterwards. The investigation took place within one evening, and the original error text was not kept, so the error wording below is quoted from official documentation only.
+
+## Problem details
+
+Versions come from the repository's dependency declarations at the time: Next.js 16.2.11, `@opennextjs/cloudflare` 1.20.2, `drizzle-orm` 0.45.1, and `@neondatabase/serverless` ^1.0.2, deployed to Cloudflare Workers.
+
+The transaction deducts from an account balance and does three things in order: lock the balance row with `SELECT ... FOR UPDATE`, decide how much to take from which batch based on what was read, then update the batches and write a ledger row. The first database entry point was:
+
+```ts
+import { neon } from "@neondatabase/serverless";
+import { drizzle } from "drizzle-orm/neon-http";
+
+export const db = drizzle(neon(databaseUrl), { schema });
+```
+
+When business code called `db.transaction(...)`, this driver could not complete the transaction and the deduction flow stopped there. Switching to `neon-serverless` let the transaction start, but a second problem appeared in production: the log entry recorded that the module-level connection pool had its I/O objects reused by different Worker requests. The design document keeps only that conclusion, not the error text.
+
+## Investigation and cause
+
+### The HTTP driver cannot run this kind of transaction
+
+Neon's serverless driver has two modes. The official documentation says `neon()` uses HTTP and fits one-shot queries and non-interactive transactions; switch to `Pool` or `Client` over WebSockets only when you need interactive transactions, sessions, or `node-postgres` compatibility. Drizzle's documentation draws the same line: the HTTP mode supports only non-interactive transactions (`db.batch()`), and interactive transactions need the WebSocket mode.
+
+"Non-interactive" means every statement is known before it is sent. This deduction reads the balance first and then decides what to write, so it is an interactive transaction, and `db.batch()` cannot replace it. In the locally installed `drizzle-orm` 0.45.1, the `transaction` method of the `neon-http` session throws:
+
+```text
+Error: No transactions support in neon-http driver
+```
+
+That text comes from the dependency source and describes what the driver does when `db.transaction()` is called. The error actually seen that night was not recorded, so it cannot be confirmed to be identical.
+
+### A module-level WebSocket pool is shared across requests
+
+The first fix changed the entry point to:
+
+```ts
+import { drizzle } from "drizzle-orm/neon-serverless";
+
+export const db = drizzle(databaseUrl, { schema });
+```
+
+In the dependency source, `drizzle(url)` with a string runs `new Pool(...)`. At module top level that makes every request share one pool, and idle WebSocket connections kept in the pool are picked up by later requests. Neon's documentation is explicit for edge runtimes such as Cloudflare Workers: WebSocket connections cannot outlive a single request, so a `Pool` or `Client` must be connected, used, and closed inside one request handler; do not create it outside a handler, and do not create it in one handler and reuse it in another.
+
+Cloudflare's error documentation describes the same restriction from the runtime side: I/O objects (streams, request and response bodies, and so on) created in one request handler cannot be accessed from another request's handler, otherwise `Cannot perform I/O on behalf of a different request` is thrown. The official example caches a `Response` in a global variable and reuses it in the next request. A WebSocket held by a module-level pool is the same kind of object.
+
+The repository records only that production logs confirmed the global pool reusing I/O across Worker requests; the log text was not kept. The two official passages explain the mechanism for this class of failure, but they are not a transcript of what was logged.
+
+### Side issue: a BOM in a secret hid the later problems
+
+The same evening, the secret used to call an upstream API had an invisible UTF-8 BOM (`U+FEFF`) in front of it, so the `Authorization` header was rejected and requests never reached the deduction step. The fix strips it when reading runtime configuration with `value.replace(/^\uFEFF/, "").trim()`, covered by a unit test that uses a fake key with a BOM. How the BOM got in is not recorded. Once it was cleaned up, requests reached the deduction step and exposed the two transaction driver problems.
+
+## Solution
+
+The database module exports both access paths: plain queries use the HTTP driver, and transactions go through a wrapper that creates a new pool on every call:
+
+```ts
+import { neon } from "@neondatabase/serverless";
+import { drizzle as drizzleHttp } from "drizzle-orm/neon-http";
+import { drizzle as drizzleServerless } from "drizzle-orm/neon-serverless";
+
+const sql = neon(databaseUrl);
+export const db = drizzleHttp(sql, { schema });
+
+function createTransactionalDb() {
+  return drizzleServerless(databaseUrl, { schema });
+}
+
+type TransactionClient = Parameters<
+  Parameters<ReturnType<typeof createTransactionalDb>["transaction"]>[0]
+>[0];
+
+export async function withDbTransaction<TResult>(
+  callback: (tx: TransactionClient) => Promise<TResult>,
+): Promise<TResult> {
+  const transactionDb = createTransactionalDb();
+  try {
+    return await transactionDb.transaction(callback);
+  } finally {
+    await transactionDb.$client.end();
+  }
+}
+```
+
+- Plain reads and writes stay on HTTP. There is no module-level WebSocket, so the cross-request restriction does not apply, and the handshake is skipped.
+- The transaction wrapper creates the pool itself, so the WebSocket lives only inside the request that called it.
+- `end()` runs in `finally`. Neon's documentation asks for connections to be closed before the request ends; otherwise available connections can be exhausted.
+- All five files that used to call `db.transaction()` now call `withDbTransaction`.
+
+Each transaction now pays one extra WebSocket handshake. That latency was not measured. Neon's documentation also mentions using native `pg` through Cloudflare Hyperdrive; that route was not tried here.
+
+## Verification
+
+After the fix was deployed, the design document recorded production checks in two entries (the first covered a single request, the second added two other input types and a repeated request):
+
+- One real successful request reduced the balance by exactly one unit.
+- Real requests of two other input types also succeeded.
+- Submitting the same request ID again did not deduct a second time.
+
+These were manual acceptance checks after deployment, recorded in the project documentation; there was no matching automated test at the time. The repository also has no unit test for `withDbTransaction`, and the Workers cross-request restriction cannot be reproduced in a local unit test. No concurrency stress test was run, so "concurrent requests no longer interfere" has no direct data behind it, only the sequential acceptance checks and the mechanism described in the official documentation.
+
+## References
+
+- [Neon serverless driver: HTTP versus WebSockets, and Pool and Client in edge runtimes](https://neon.com/docs/serverless/serverless-driver)
+- [Drizzle ORM: connecting to Neon (when to use HTTP, WebSocket, or TCP)](https://orm.drizzle.team/docs/connect-neon)
+- [Cloudflare Workers errors: Cannot perform I/O on behalf of a different request](https://developers.cloudflare.com/workers/observability/errors/#cannot-perform-io-on-behalf-of-a-different-request)

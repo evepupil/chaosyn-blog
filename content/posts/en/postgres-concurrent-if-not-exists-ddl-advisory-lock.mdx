@@ -1,0 +1,84 @@
+---
+title: "Fixing PostgreSQL 'tuple concurrently updated' When Two Services Run CREATE TABLE IF NOT EXISTS at Startup"
+description: "Two services sharing one PostgreSQL database ran CREATE TABLE IF NOT EXISTS on boot. Started together, they hit tuple concurrently updated and the audit sink broke. Taking pg_advisory_xact_lock in a transaction runs bootstrap one at a time."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "PostgreSQL"
+  - "Docker"
+draft: true
+pinned: false
+translationKey: "postgres-concurrent-if-not-exists-ddl-advisory-lock"
+---
+
+A Node.js proxy service and its management console share one PostgreSQL database, and both run `CREATE TABLE IF NOT EXISTS` and `ALTER TABLE … ADD COLUMN IF NOT EXISTS` when they boot. When `docker compose up -d` started the two together, bootstrap failed with `tuple concurrently updated` or a duplicate `pg_type` error. The audit sink was then marked broken, events were dropped silently, and the newly added columns never appeared. `IF NOT EXISTS` only promises not to fail when the table already exists; it does not promise that two sessions running it at the same moment will not collide. Wrapping each bootstrap in a transaction that first takes the same `pg_advisory_xact_lock` makes the callers take turns, and the problem goes away.
+
+## Problem details
+
+The system has two independent processes: a proxy that forwards requests and writes audit events, and a console that reads the audit data. Both connect to the same PostgreSQL database and call a schema function on startup. The function is a series of idempotent statements:
+
+```sql
+CREATE TABLE IF NOT EXISTS audit_events (...);
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS actor_user text;
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events (ts);
+```
+
+Starting either service alone works. When both are started with `docker compose up -d proxy console`, the two schema functions reach the database at almost the same instant and one of them receives an error from PostgreSQL. The commit message records two forms: `tuple concurrently updated`, and a duplicate `pg_type` error.
+
+The consequences are quieter than a failed start. The audit write component treated the failed bootstrap as meaning the sink was unusable, so audit events written afterwards were dropped with no alert. The issue came up while rolling out a feature that records the acting user on each audit event. The new columns never showed up in the table, and that led back to the bootstrap conflict.
+
+## Investigation and cause
+
+PostgreSQL's documentation says one thing about `CREATE TABLE IF NOT EXISTS`: if a relation with the same name already exists, no error is raised and a notice is issued instead, and there is no guarantee the existing relation resembles the one that would have been created. It makes no promise about two sessions running the same statement at the same time.
+
+When two sessions run it concurrently, each checks whether the table exists, both see that it does not, and both go on to create it, writing records for the same table into the system catalogs. The session that writes second collides with the first and fails with a catalog-level error. `tuple concurrently updated` and the duplicate `pg_type` error are both of this kind. `ADD COLUMN IF NOT EXISTS` also checks first and modifies afterwards, so it has the same window. Which error appears depends on where the two sessions interleave, so the outcome differs from boot to boot.
+
+The statement that no lock covers the gap between the check and the creation is an inference from the documentation wording and the form of the errors. The commit message confirms only that two sessions racing the same DDL produce these two kinds of errors; it does not go into the order of catalog writes.
+
+## Solution
+
+A PostgreSQL advisory lock is a lock whose meaning the application defines: the database only makes holders mutually exclusive, and the application decides what resource the key stands for. The transaction-level `pg_advisory_xact_lock(key)` is released automatically when the transaction commits or rolls back, so there is nothing to unlock by hand.
+
+Every caller that runs schema bootstrap uses the same fixed key, takes the lock at the start of a transaction, and then runs the original DDL:
+
+```ts
+// One fixed key shared by every bootstrap caller
+const SCHEMA_LOCK_KEY = 4021975318;
+
+export async function ensureSchema(db: Db): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(${SCHEMA_LOCK_KEY}::bigint)`,
+    );
+    await tx.execute(sql`CREATE TABLE IF NOT EXISTS audit_events (...)`);
+    await tx.execute(
+      sql`ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS actor_user text`,
+    );
+    await tx.execute(
+      sql`CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events (ts)`,
+    );
+  });
+}
+```
+
+With this in place, the caller that arrives first holds the lock and runs the DDL, and the other waits at the lock statement. When the first commits and the lock is released, the second runs the same statements. The table and columns already exist, so `IF NOT EXISTS` turns them into no-ops. The DDL itself stays idempotent, which means older installs that predate a column take the same path when they upgrade.
+
+A few points to watch:
+
+- Every bootstrap function that touches these tables must use the same key. This project has two such functions, one for the audit table and one for the policy table, and both take the same lock. A function that skips it still races with the others.
+- The lock is a convention, and the database does not enforce it. If other code in the same database also uses advisory locks, the keys must not collide.
+- If any statement in the transaction fails, the whole transaction rolls back and the lock is released, so waiting callers can proceed.
+- With more services, or a slow bootstrap, another option is to move migrations into a separate one-shot step that runs before the application services. The approach here fits the existing structure where each service makes sure its tables exist on startup.
+
+## Verification results
+
+The commit message records a check on a deployment server: one clean boot with no bootstrap errors, the new actor columns present, and an end-to-end operator attribution against the real upstream database that worked.
+
+What is not recorded: the commit added no automated test, and the error was not reproduced locally with concurrent sessions. There was no PostgreSQL on the machine used to write this article, so the error behavior described here comes from the commit message and was not rerun. The claim that simultaneous startup no longer collides rests on one clean boot on the server, not on repeated concurrent runs.
+
+## References
+
+- [PostgreSQL documentation: CREATE TABLE, the IF NOT EXISTS clause](https://www.postgresql.org/docs/current/sql-createtable.html)
+- [PostgreSQL documentation: Advisory Locks (13.3.5)](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS)
+- [PostgreSQL documentation: Advisory Lock Functions](https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)

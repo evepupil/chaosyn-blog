@@ -1,0 +1,118 @@
+---
+title: "Fix Next.js 500 Errors on Cloudflare Workers Caused by Pino's SonicBoom by Logging Through console"
+description: "A Next.js app on Cloudflare Workers via OpenNext passed build and dry run, but the first live health check returned 500 with SonicBoom in the stack. Pino writes to the stdout file descriptor, which Workers lacks; console logging fixed it."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Cloudflare"
+  - "Node.js"
+draft: true
+pinned: false
+translationKey: "nextjs-workers-pino-sonicboom-500"
+---
+
+A Next.js app deployed to Cloudflare Workers through OpenNext passed `cf:build` and `wrangler deploy --dry-run`, but the first live health check failed. The runtime stack in Workers Logs contained `SonicBoom`, `node:fs.write`, and `validateWriteArgs`, all of which come from the Pino logger. By default Pino writes through SonicBoom to the stdout file descriptor, while the Workers `node:fs` module is a virtual file system that exposes only `/bundle`, `/tmp`, and a few device files, with no writable stdout descriptor. Replacing the logger for the Cloudflare target with one that calls `console` directly, and removing `pino`, restored the live requests.
+
+## Problem details
+
+The app is output from the NextDevTpl generator. The generator can produce Node.js, Docker, and Cloudflare targets from one template, and the Cloudflare target uses the OpenNext adapter and Wrangler. The versions below come from the `package.json` and `wrangler.jsonc` of that time:
+
+| Item                     | Version or setting                              |
+| ------------------------ | ----------------------------------------------- |
+| Next.js                  | 16.2.11                                         |
+| `@opennextjs/cloudflare` | 1.20.2                                          |
+| Wrangler                 | 4.113.0                                         |
+| `pino`                   | ^10.3.0                                         |
+| `compatibility_date`     | 2026-07-24                                      |
+| `compatibility_flags`    | `nodejs_compat`, `global_fetch_strictly_public` |
+
+Every pre-deployment check passed: dependency install, the OpenNext build, and `wrangler deploy --dry-run` reported no errors. After deployment, the first live health check failed with a 500, and the first runtime stack in Workers Logs contained `SonicBoom`, `node:fs.write`, and `validateWriteArgs`.
+
+The full error text was not saved at the time, so this article can only quote those three stack keywords. They are enough to point at the logging library, and the analysis below relies only on them plus the official Pino and Cloudflare documentation.
+
+## Investigation and cause
+
+### The build cannot show this problem
+
+`wrangler deploy --dry-run` validates configuration and bundles the code, but it does not handle a request, so no log write ever runs. The write happens when the first live request calls something like `logger.info()`, which is why this class of problem only appears inside the Workers runtime.
+
+### Pino writes to file descriptor 1 by default
+
+In production the project's logger module called `pino(baseOptions)` directly, and in development it used `pino-pretty`:
+
+```ts
+// Production: structured JSON to stdout
+return pino(baseOptions);
+```
+
+The Pino documentation states that `pino.destination` uses `process.stdout.fd` (that is, 1) as the file descriptor unless told otherwise, and that it is implemented on `sonic-boom`. SonicBoom writes to that descriptor through `node:fs`, which matches `SonicBoom` and `node:fs.write` in the stack.
+
+### The Workers node:fs has no stdout descriptor
+
+With `nodejs_compat` enabled and a compatibility date of 2025-09-01 or later, Workers provides `node:fs` by default, so importing it does not fail. Cloudflare documents the initial virtual file system as three parts:
+
+- `/bundle`: the modules in the Worker bundle, read-only;
+- `/tmp`: a writable temporary directory whose contents last only for the current request;
+- `/dev`: the character devices `null`, `random`, `full`, and `zero`.
+
+Standard output takes a different path. `process.stdout` and `process.stderr` are implemented as non-TTY writable streams whose output goes to normal logging with a `stdout:` or `stderr:` prefix. The two documented ways to write logs are therefore `process.stdout` and `console`; calling `fs.write` on descriptor 1 is not one of them.
+
+From these sources one can infer that SonicBoom's write to descriptor 1 is rejected inside `node:fs` argument validation, and the request throws. This is an inference from the stack keywords and the documentation; the specific rejection reason was not captured separately in Workers.
+
+### Why the fix removes Pino
+
+Cloudflare documents that `console` output goes to Workers Logs and that object arguments are stored as structured fields. The project's `wrangler.jsonc` already enables `observability.logs`. For the Cloudflare target, handing logs straight to `console` reaches the same collection channel without a logging library that depends on a file descriptor.
+
+## Solution
+
+For the Cloudflare target the generator now does three things:
+
+1. It writes `cloudflare/templates/logger.ts` to `src/lib/logger/index.ts` in the generated project, replacing the Pino-based implementation.
+2. It removes `pino` and `pino-pretty` from the generated `package.json`.
+3. Its compatibility structure check asserts that neither dependency remains, that the logger source no longer contains `from "pino"`, and that it does contain a `console[` call.
+
+The replacement keeps the existing call style, including `child(context)` and the "object first, message second" form of `logger.info({ ... }, "message")`. The core is one table mapping levels to `console` methods and one write function. A trimmed excerpt:
+
+```ts
+const CONSOLE_METHODS = {
+  debug: "debug",
+  error: "error",
+  fatal: "error",
+  info: "log",
+  warn: "warn",
+} as const;
+
+function writeLog(level, context, dataOrMessage, message) {
+  const data =
+    typeof dataOrMessage === "string"
+      ? context
+      : { ...context, ...dataOrMessage };
+  const text = typeof dataOrMessage === "string" ? dataOrMessage : message;
+  const details = Object.keys(data).length > 0 ? data : undefined;
+  const output = console[CONSOLE_METHODS[level]];
+
+  if (text && details) output(text, details);
+  else if (text) output(text);
+  else if (details) output(details);
+}
+```
+
+`fatal` maps to `console.error`, so fatal logs still land at the error level in Workers Logs.
+
+The approach has clear costs. It does no level filtering, so calls at every level are written, and the output is no longer a single line of Pino JSON but `console` text plus an object argument. Anything downstream that depends on the old JSON line format needs its own adaptation.
+
+## Verification
+
+- The new unit test file `cloudflare-logger.test.ts` has two cases: a child logger's context merges with the call arguments and is written through `console.log`, and a failed API response goes through `console.error`. The tests replace the `console` methods to inspect arguments; they do not run inside the Workers runtime.
+- The compatibility structure check asserts the three generated-output constraints above for the Cloudflare target.
+- After regenerating the project and deploying it to a temporary custom domain, the repository documentation records a Worker startup time of 26 ms, HTTP 200 from the home page, HTTP 200 from the auth session API and `/api/health`, and `pass` for the configuration, application, and database checks in the health report. The temporary domain, Worker, and related resources were deleted afterwards.
+
+Verification boundary: the live results come from the repository's written record, no automated test executes the logging code inside the Workers runtime, and other Pino output options such as a custom destination stream were not tried. The fix here is simply to remove Pino.
+
+## References
+
+- [Cloudflare Workers: Node.js fs module (virtual file system)](https://developers.cloudflare.com/workers/runtime-apis/nodejs/fs/)
+- [Cloudflare Workers: Node.js process module (stdout and stderr)](https://developers.cloudflare.com/workers/runtime-apis/nodejs/process/)
+- [Cloudflare Workers: Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+- [Pino API: `pino.destination`](https://github.com/pinojs/pino/blob/main/docs/api.md)

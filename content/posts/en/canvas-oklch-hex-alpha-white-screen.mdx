@@ -1,0 +1,94 @@
+---
+title: "Fixing a White Screen Caused by Appending Hex Alpha to an oklch Color in canvas addColorStop"
+description: "After the theme color became oklch, a Next.js home page went blank in production while the local build passed. Appending a hex alpha like 55 to oklch(...) is not a valid color, so addColorStop threw. color-mix() adds alpha safely."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Frontend"
+draft: true
+pinned: false
+translationKey: "canvas-oklch-hex-alpha-white-screen"
+---
+
+The home page of a Next.js project went blank in production while the local `build` passed. The hero section draws a line chart on a canvas, reads its gradient color from the theme variable `--primary`, and appends hex suffixes such as `55` and `00` to add transparency. Once the theme color became `oklch(...)`, the result `oklch(...)55` was not a valid color, `CanvasGradient.addColorStop` threw a `SyntaxError`, no error boundary caught it, and React unmounted the whole tree. Generating the color with `color-mix(in srgb, color N%, transparent)` instead works for oklch, hex, and rgb alike.
+
+## Problem details
+
+The failing page is the marketing home page of NextDevTpl. Its hero section has a line panel drawn on a `canvas`. The versions come from the `package.json` just before the fix: Next.js 16.1.4, React 19.2.3, and Tailwind CSS 4.
+
+The drawing code runs in a `useEffect`. It reads the theme color and then adds transparency to the gradient and the glow:
+
+```ts
+const cs = getComputedStyle(document.documentElement);
+const accent = cs.getPropertyValue("--primary").trim() || "#0F5C57";
+
+grad.addColorStop(0, `${accent}55`);
+grad.addColorStop(1, `${accent}00`);
+// ...
+ctx.fillStyle = `${accent}22`;
+```
+
+On 2026-07-03 the project committed a new palette and a full redesign of the marketing home page; `--primary` became `oklch(0.40 0.072 184)`, and the hero panel was rewritten with the page. Commit `29b4758`, dated 2026-07-07, fixed the white screen. Its message labels the failure P0 and notes that the local build could not catch it because it only triggers at runtime in the browser. The repository does not record how long production was blank.
+
+## Investigation and cause
+
+### A hex suffix only works on hex colors
+
+`#0F5C57` followed by `55` gives `#0F5C5755`, a valid eight-digit hex color whose last two digits are the alpha. The fallback value `#0F5C57` in the code has exactly this shape, so the concatenation worked for as long as the theme color was hex.
+
+With an oklch theme color, `getPropertyValue("--primary")` returns the declared text `oklch(0.40 0.072 184)`, and the concatenation becomes `oklch(0.40 0.072 184)55`. Two characters follow the closing parenthesis, and the browser cannot parse the result as a CSS color.
+
+### addColorStop throws on an invalid color
+
+MDN documents that `CanvasGradient.addColorStop()` throws a `SyntaxError` when `color` cannot be parsed as a CSS `<color>`. Replaying the call in a local headless Chromium 149 produced:
+
+```text
+SyntaxError: Failed to execute 'addColorStop' on 'CanvasGradient':
+The value provided ('oklch(0.40 0.072 184)55') could not be parsed as a color.
+```
+
+In the same replay, `#0F5C57` plus `55` did not throw. `ctx.fillStyle` behaves differently: after setting it to `#123456` and then assigning `oklch(0.40 0.072 184)22`, reading it back still returned `#123456`, so the invalid assignment was silently ignored. In the hero, the two `addColorStop` calls were the ones that threw; the `fillStyle` line would only have drawn the glow in the wrong color.
+
+### Why the exception became a white screen
+
+The exception occurred inside a `useEffect` with no `try/catch` and no error boundary above the component. The React documentation states that since React 16, an error not caught by any error boundary unmounts the whole component tree, which leaves a blank page.
+
+### Why the build did not catch it
+
+`getPropertyValue` returns a plain `string` in TypeScript, and whether the concatenated string is a valid color is only checked by the browser at runtime. Neither server rendering nor `next build` runs the canvas code.
+
+## Solution
+
+Commit `29b4758` added a helper that builds the color with `color-mix()` and replaced all three concatenations:
+
+```ts
+const withAlpha = (color: string, pct: number) =>
+  `color-mix(in srgb, ${color} ${pct}%, transparent)`;
+
+grad.addColorStop(0, withAlpha(accent, 33));
+grad.addColorStop(1, withAlpha(accent, 0));
+// ...
+ctx.fillStyle = withAlpha(accent, 13);
+```
+
+`color-mix(in srgb, color N%, transparent)` takes N% of the color and leaves the rest transparent, so the result has an alpha of N%. The percentages are converted from the old hex alphas: `0x55` is about 33%, `0x22` about 13%, and `0x00` is 0. MDN lists `color-mix()` as available across major browsers since May 2023. The color argument can be oklch, hex, or rgb, and the commit message says the helper handles all three, so changing the theme color format again does not require touching this code.
+
+The fix only changes how the color is written. It adds neither a `try/catch` around the drawing code nor an error boundary.
+
+## Verification
+
+- The commit message states the root cause and the three replacements. It does not record a browser check of the home page after the fix, and the repository has no automated test for the hero component.
+- For this article, the color strings were replayed separately in a local headless Chromium 149.0.7827.55 on Windows:
+  - `oklch(0.40 0.072 184)55` passed to `addColorStop` threw the `SyntaxError` shown above;
+  - `#0F5C57` plus `55` did not throw;
+  - `color-mix(...)` generated by `withAlpha` was accepted by both `addColorStop` and `fillStyle` at 33, 13, and 0 percent, for an `oklch(0.40 0.072 184)` input as well as `#0F5C57`.
+- After `color-mix(in srgb, ...)` converted this oklch color to sRGB, `fillStyle` read back as `color(srgb -0.0128384 0.32934 0.298045 / 0.13)`. The red component is slightly below 0, which means this dark teal lies marginally outside the sRGB gamut. The drawn color was not compared, so this only shows that the browser accepted the value.
+
+Verification boundary: the replay covers color-string parsing only. It did not run the full home page or reproduce the white screen itself; the link between the uncaught error and the blank page comes from the commit message and the React documentation.
+
+## References
+
+- [MDN: CanvasGradient.addColorStop()](https://developer.mozilla.org/en-US/docs/Web/API/CanvasGradient/addColorStop)
+- [MDN: color-mix()](https://developer.mozilla.org/en-US/docs/Web/CSS/color_value/color-mix)
+- [React: Error Boundaries (uncaught errors unmount the whole component tree)](https://legacy.reactjs.org/docs/error-boundaries.html)

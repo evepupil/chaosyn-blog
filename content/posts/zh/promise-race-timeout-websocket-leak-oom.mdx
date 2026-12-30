@@ -1,0 +1,139 @@
+---
+title: "Promise.race 超时没有关掉 WebSocket，批量语音合成拖垮 2C2G 服务器，改用流式接口并移出生产链"
+description: "给 WebSocket 语音合成套 Promise.race 超时，超时后连接仍然开着，批量合成时孤儿连接累积到 OOM。处理方式是改用带握手超时的流式接口、降低并发，最终把这个免费引擎移出生产调度链。文中写明哪些验证缺失。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "Node.js"
+draft: true
+pinned: false
+translationKey: "promise-race-timeout-websocket-leak-oom"
+---
+
+Ankigenix 的牌组语音功能在后台批量合成整副牌组时，Node 进程的内存涨到 GB 级，最终在 2C2G 服务器上 OOM。合成走的是一个免费的 WebSocket 在线语音端点，代码用 `Promise.race` 给每次合成加了 15 秒超时。超时只让调用方放弃等待，WebSocket 连接本身没有关，端点限流变慢时，被丢弃的合成越攒越多。
+
+处理分三步：改用带握手超时的流式接口，把后台任务并发从 2 降到 1，最后把这个引擎从生产调度链里移除。仓库只留下了内存观察脚本，没有留下运行结果，所以“泄漏已消除”没有数据证明，下文会逐项标出来。
+
+## 问题详情
+
+牌组语音由 Inngest（后台任务编排服务）里的一个函数批量生成，跑在一台 2 核 2 GB 的单进程服务器上。最初的主引擎是免费的 Edge 在线语音合成，通过 `edge-tts-universal`（仓库声明 `^1.3.3`，本机安装 1.3.3）用 WebSocket 访问。
+
+批量合成整副牌组时，进程常驻内存持续上涨，最终 OOM。提交说明称，牌组页的语音按钮就是因此在 2026-05-08 被隐藏的。隐藏按钮的那次提交只改了界面，原因写在后来的修复提交里。
+
+出问题的超时写法是：
+
+```ts
+const tts = new EdgeTTS(truncated, selectedVoice);
+const result = await Promise.race([
+  tts.synthesize(),
+  new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error("Edge TTS 请求超时 (15s)")), 15_000),
+  ),
+]);
+```
+
+## 排查与原因
+
+### Promise.race 只决定谁先返回，不取消另一个
+
+MDN 对 `Promise.race` 的说明是：一个 promise 先完成，不会自动取消另一个，另一个的结果只是被忽略；这样会让网络连接和定时器比必要的时间活得更久，能用 `AbortController` 就应该用它。
+
+上面的代码里，输掉比赛的是 `synthesize()`，它背后持有一条 WebSocket。超时只让 `await` 抛出异常，没有人去关这条连接。
+
+### 这个库只在收到 turn.end 或出错时才关连接
+
+提交说明把根因写成：库内没有 `finally` 兜底，被丢弃的 promise 背后的连接和接收缓冲区一直驻留。写这篇文章时读了本机安装的 `edge-tts-universal` 1.3.3 源码，与这个说法一致：内部的 `_stream()` 只在收到服务端 `turn.end` 消息时调用 `websocket.close()`，异步生成器里没有 `try/finally`，调用方放弃迭代也不会关闭连接。
+
+正常情况下端点很快发完 `turn.end`，连接随之关闭，问题不明显。端点限流变慢后，每次合成都超过 15 秒，每次都被丢弃，连接和已收到的音频数据却还在。批量任务并发 2 路，孤儿连接以每个超时一条的速度累积，在 2 GB 内存里涨到 OOM。
+
+这条因果链来自提交说明和源码阅读。仓库没有保存修复前的内存曲线或堆快照，也没有抓到端点限流的响应，不能确认内存上涨的每一部分都来自这些连接。
+
+## 解决办法
+
+### 第一步：改用流式接口和握手超时
+
+用 `Communicate` 的流式接口代替 `synthesize()`，并传入 `connectionTimeout`：
+
+```ts
+const communicate = new Communicate(truncated, {
+  voice: selectedVoice,
+  connectionTimeout: 10_000,
+});
+
+for await (const chunk of communicate.stream()) {
+  if (chunk.type === "audio" && chunk.data) chunks.push(chunk.data);
+}
+```
+
+提交说明的设计是：握手超时由库内部触发关闭，正常读到 `turn.end` 时库自己关闭连接，不再有被丢弃的 promise。同一次提交把 Inngest 函数的并发从 2 降到 1，削掉一半的峰值内存。`connectionTimeout` 的实际行为没有单独验证过。
+
+### 第二步：给整条流加硬超时
+
+`connectionTimeout` 只覆盖握手。连接建立后如果端点不再发数据，循环会一直等。同一天稍后的提交把迭代器改成手动驱动，用一个定时器和 `Promise.race` 给整条流设 20 秒上限，并在 `finally` 里清理定时器、调用 `iterator.return()`：
+
+```ts
+try {
+  while (true) {
+    const next = await Promise.race([iterator.next(), timeout]);
+    if (next.done) break;
+    // collect chunk
+  }
+} finally {
+  if (timer) clearTimeout(timer);
+  await iterator.return?.()?.catch(() => undefined);
+}
+```
+
+这一步仍然有缺口，见下一节的复核。
+
+### 第三步：把 Edge 移出生产调度链
+
+两次修复之后，同一天的最后一次提交仍然选择移除这个引擎：提交说明认为免费 WebSocket 引擎在 2C2G 上批量合成会因连接堆积 OOM，作为兜底反而会拖垮整个服务。调度链变成 Google → Azure 两级，两者都失败就抛错，由后台任务的失败回调把牌组标记为失败，不再降级。Google 和 Azure 两条链路是纯 `fetch` 加 `AbortSignal.timeout`，提交说明认为没有这个问题。
+
+被隐藏的语音按钮在这之前几分钟已经恢复。Edge 的代码留在仓库里，只给声音映射表复用，并给内存观察脚本调用。
+
+### 补充复核：硬超时抛错了，也未必能返回
+
+下面这段不是当时的修复记录，是写文章时对第二步代码的复核。异步生成器的 `return()` 请求会排在尚未完成的 `next()` 之后。如果生成器正卡在一个永远不会完成的 `await` 上，超时分支抛出异常后，`finally` 里的 `await iterator.return()` 会一直挂着：
+
+```js
+async function* stalled() {
+  try {
+    await new Promise(() => {}); // 永远不完成，模拟连接静默
+    yield 1;
+  } finally {
+    console.log("generator finally ran");
+  }
+}
+
+const it = stalled();
+// 200ms 后 Promise.race([it.next(), timeout]) 因超时 reject
+// 之后 it.return() 在 1000ms 内仍然没有 settle，finally 也没有执行
+```
+
+在 Node.js v24.22.1 上，这个桩代码的输出是 `race rejected: timeout 200ms` 和 `return() still pending after 1000ms`。真实库的 `_stream()` 在没有消息时每 50 ms 轮询一次队列、不会让出，行为与桩代码相同，因此“连接建立后端点静默”这种情况下，20 秒硬超时抛出的错误可能要等到连接自己结束才会让函数返回。这是源码阅读加桩代码的结论，没有对真实端点复现。
+
+更稳妥的做法取决于库是否提供取消能力：能传 `AbortSignal` 的接口就在超时时 `abort()`；拿不到底层 socket 时，超时后不要 `await` 生成器的 `return()`，并把合成放进可以整体回收的进程里。这是建议，仓库里没有这样改过。
+
+## 验证结果
+
+可以确认的：
+
+- 根因的描述有提交说明和库源码两处依据。
+- 最终生产链不包含 Edge，调研文档记录“Edge 已因 OOM 移除出生产链”。
+
+没有证据的：
+
+- 为验证修复新增了 `scripts/tts-mem-check.ts`，用法是反复调用合成并打印 RSS，顺序基线 100 次、并发压测 200 次 8 并发。仓库里没有任何一次运行结果，因此“流式接口消除了连接泄漏”没有数据。
+- 没有线上内存曲线，没有批量合成修复前后的成功率对比。
+- 仓库的代码评估文档把“Edge 代码仍在仓库，易被误用回生产”列为低风险项。
+
+这篇记录能支持的结论是：`Promise.race` 超时不会释放底层连接，这一点有官方文档和源码依据；具体哪一步修复让内存恢复正常，没有数据可以区分。
+
+## 参考资料
+
+- [MDN：Promise.race()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/race)
+- [MDN：AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController)
+- [MDN：AbortSignal.timeout()](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static)
+- [edge-tts-universal（npm）](https://www.npmjs.com/package/edge-tts-universal)

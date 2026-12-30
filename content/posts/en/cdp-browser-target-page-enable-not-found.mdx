@@ -1,0 +1,101 @@
+---
+title: "Fixing intermittent 'Page.enable' wasn't found when driving Edge over CDP: take only the port and find the page in /json/list"
+description: "A Node script driving headless Edge over the DevTools protocol sometimes got Page.enable not found: the ws address in the startup log is a browser-level target. The fix: take only the port and find the page via /json/list."
+published: "2026-12-30"
+locale: "en"
+tags:
+  - "postmortem"
+  - "Node.js"
+draft: true
+pinned: false
+translationKey: "cdp-browser-target-page-enable-not-found"
+---
+
+LeafPress starts headless Edge from Node and uses the Chrome DevTools Protocol (CDP, the browser's remote debugging protocol) to turn HTML cards into images. In the full-repository gate, the end-to-end test that launches a real Edge failed once: the browser answered that the `Page.enable` command could not be found, and a rerun passed. The code had two ways to find the debugging entry point, and one of them produced a browser-level WebSocket address, which rejects page commands.
+
+The fix takes only host and port from both sources, finds the page's WebSocket address through `/json/list`, and ignores the port file until it is complete. The selection logic has 5 unit tests; the intermittent failure itself was never reproduced reliably.
+
+## Problem details
+
+The rendering step starts Edge with `--headless=new --remote-debugging-port=0 --user-data-dir=<temp dir>`. Port 0 lets the browser pick a free port, so the Node side must find that port, connect, and send `Page.enable`, device emulation, and screenshot commands.
+
+Before committing a research document, the full-repository gate ran, and the end-to-end test that starts a real Edge failed once: during layout the browser replied that it could not find the `Page.enable` command. The progress document keeps only this paraphrase, not the raw response; the test passed on a rerun. The same path could also hit the failure randomly during manual use.
+
+## Investigation and cause
+
+### The two sources do not give the same kind of address
+
+The Chrome DevTools Protocol documentation says that with `--remote-debugging-port=0` the chosen port and the browser target path are written to stderr and to the `DevToolsActivePort` file in the profile directory. The two have different shapes:
+
+- One stderr line: `DevTools listening on ws://127.0.0.1:<port>/devtools/browser/<guid>`.
+- The `DevToolsActivePort` file: the port on the first line, `/devtools/browser/<guid>` on the second.
+
+The documentation also says the `webSocketDebuggerUrl` in `/json/version` is the browser target (the path contains `browser`, not `page`), and that page targets come from `/json/list` with paths like `/devtools/page/<id>`. Page-domain commands go to a page target, which the experiment below checks.
+
+### The old code used the browser-level address when the log appeared first
+
+The old logic read the port file first, fell back to the ws address in stderr, and then did this:
+
+```ts
+let pageWs: string | null = wsUrl.startsWith("ws://") ? wsUrl : null;
+```
+
+From the port file the code obtained `http://127.0.0.1:<port>` and went on to find a page in `/json/list`, which works. From stderr it obtained the full `ws://…/devtools/browser/…` and treated it as a page address, skipping `/json/list`. Every `Page.enable` sent afterwards failed. The startup log sometimes appears before the port file, which is why this path only triggers occasionally.
+
+### Confirming the browser-target error on Edge 159
+
+While writing this article, a minimal experiment was repeated on the local Edge 159.0.4402.78: launch headless Edge with the same flags, read the address from stderr, connect and send `Page.enable`; then take the page address from `/json/list` and send the same command.
+
+```text
+browser target Page.enable -> {"id":1,"error":{"code":-32601,"message":"'Page.enable' wasn't found"}}
+page target Page.enable -> {"id":1,"result":{}}
+```
+
+The browser target returns CDP's "method not found" code `-32601`, while the page target succeeds, which confirms the mechanism: the command was sent to the wrong target. In this experiment both stderr and the port file were readable, so the "log before file" timing and the intermittent test failure were not reproduced.
+
+### The port file can be half-written
+
+The second issue is defensive. The first line of the port file is the port; if the file is read after only "52" has been written while the real port is 52345, using it as a port keeps connecting to the wrong place. The commit message and the tests treat this case explicitly, but nothing records it happening in a real run.
+
+## Solution
+
+Extract "find the debugging entry point" into a pure function that takes the port file content and the stderr text and returns an HTTP base address:
+
+```ts
+export function devtoolsHttpBase(
+  activePortFile: string | null,
+  stderrText: string,
+): string | null {
+  // port on line 1, path on line 2; without a newline, line 1 may be incomplete
+  const lines = activePortFile?.split("\n") ?? [];
+  const port = lines.length > 1 ? lines[0]?.trim() : undefined;
+  if (port && /^\d+$/.test(port)) return `http://127.0.0.1:${port}`;
+  const match = stderrText.match(/DevTools listening on ws:\/\/([^/\s]+)\//);
+  return match?.[1] ? `http://${match[1]}` : null;
+}
+```
+
+- Both sources contribute only host and port; the full ws address from stderr is no longer used.
+- The first line of the port file is used only when it is followed by a newline and is all digits; otherwise the code falls back to stderr.
+- Connection always goes through `GET <base>/json/list`, picks the target with `type === "page"` and a `webSocketDebuggerUrl`, and connects to that page address.
+- If neither source is available yet, the function returns `null`, the caller waits 200 ms and retries, and it reports that the debugging port did not come up once the deadline passes.
+
+## Verification
+
+The new `tests/platforms/xiaohongshu/cdp.test.ts` has 5 cases:
+
+| Scenario                                               | Expected                                                      |
+| ------------------------------------------------------ | ------------------------------------------------------------- |
+| Complete port file                                     | Use the port from the first line                              |
+| Only the stderr address                                | Take host and port, do not use the ws address                 |
+| Incomplete port file such as `52`, or non-numeric `5a` | Ignore it and fall back to stderr; `null` if both are missing |
+| First line has its newline, second line unfinished     | The first line is usable                                      |
+| Neither file nor stderr                                | Return `null`                                                 |
+
+The commit message and progress document record that the full gate passed: 145 tests in the shared package, 1106 in the root package (2 skipped), 8 in the group that starts a real Edge, and 57 in the web package.
+
+Boundary: the intermittent failure was never reproduced reliably, and there is no repeated stress run after the fix. The 5 tests cover the selection logic, and the Edge 159 experiment covers the mechanism that a browser target rejects page commands. All that can be said about eliminating the intermittent failure is that it did not appear again in the gate.
+
+## References
+
+- [Chrome DevTools Protocol: HTTP endpoints, browser target, and DevToolsActivePort](https://chromedevtools.github.io/devtools-protocol/)

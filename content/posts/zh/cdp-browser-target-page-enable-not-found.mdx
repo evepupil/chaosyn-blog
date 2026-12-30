@@ -1,0 +1,101 @@
+---
+title: "手写 CDP 连接本机 Edge 偶发报 Page.enable 找不到，改成只取端口并从 /json/list 找页面"
+description: "用 Node 通过 DevTools 协议驱动无头 Edge 截图，偶发返回 Page.enable 找不到。启动日志里的 ws 地址是浏览器级目标，不接受页面命令。处理方式是只取端口，页面地址统一从 /json/list 查，端口文件没写完时不用。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "Node.js"
+draft: true
+pinned: false
+translationKey: "cdp-browser-target-page-enable-not-found"
+---
+
+LeafPress 用 Node 启动无头 Edge，通过 Chrome DevTools Protocol（CDP，浏览器的远程调试协议）把 HTML 卡片截成图片。整仓门禁里真启动 Edge 的端到端测试偶发失败：浏览器回复“找不到 `Page.enable` 这个命令”，重跑又能通过。原因是代码有两处途径找到调试入口，其中一条拿到的是浏览器级的 WebSocket 地址，向它发页面命令会被拒绝。
+
+处理方式是两个来源都只取主机和端口，页面的 WebSocket 地址统一从 `/json/list` 里找，端口文件还没写完整时不使用。选择逻辑有 5 条单元测试，偶发失败本身没有被稳定复现。
+
+## 问题详情
+
+出图步骤用 `--headless=new --remote-debugging-port=0 --user-data-dir=<临时目录>` 启动 Edge。端口为 0 表示由浏览器自己挑空闲端口，Node 侧需要再把这个端口找出来，连上去发 `Page.enable`、设备仿真、截图等命令。
+
+提交文档前跑整仓门禁，真启动 Edge 的端到端测试失败了一次，排版阶段浏览器回复“找不到 `Page.enable` 这个命令”。进度文档里只留下了这句中文转述，没有保留原始响应；重跑一次后测试通过。同一条路径在手动使用时也可能随机遇到。
+
+## 排查与原因
+
+### 两个来源给出的不是同一种地址
+
+Chrome DevTools Protocol 官方文档说明，用 `--remote-debugging-port=0` 启动后，选中的端口和浏览器目标路径会写入 stderr，也会写入用户目录里的 `DevToolsActivePort` 文件。两处内容形式不同：
+
+- stderr 一行：`DevTools listening on ws://127.0.0.1:<port>/devtools/browser/<guid>`。
+- `DevToolsActivePort` 文件：第一行是端口，第二行是 `/devtools/browser/<guid>`。
+
+官方文档同时说明，`/json/version` 返回的 `webSocketDebuggerUrl` 是浏览器目标（路径里是 `browser`，不是 `page`），页面目标要从 `/json/list` 里取，路径形如 `/devtools/page/<id>`。页面域的命令要发给页面目标，下面的实验会验证这一点。
+
+### 旧代码在日志先出现时直接用了浏览器级地址
+
+旧逻辑先读端口文件，读不到就匹配 stderr 里的 ws 地址，然后：
+
+```ts
+let pageWs: string | null = wsUrl.startsWith("ws://") ? wsUrl : null;
+```
+
+端口文件来源得到的是 `http://127.0.0.1:<port>`，后续去 `/json/list` 找页面，这条路径正常。stderr 来源得到的是完整 `ws://…/devtools/browser/…`，会被直接当成页面地址，跳过 `/json/list`。随后发出的 `Page.enable` 全部失败。启动日志有时比端口文件先出现，这条路径就只是偶发触发。
+
+### 在 Edge 159 上确认了浏览器目标的错误
+
+写这篇文章时，在本机 Edge 159.0.4402.78 上重做了一次最小实验：用同样参数启动无头 Edge，读取 stderr 中的地址，连接后发送 `Page.enable`；再从 `/json/list` 取页面地址发同一条命令。
+
+```text
+browser target Page.enable -> {"id":1,"error":{"code":-32601,"message":"'Page.enable' wasn't found"}}
+page target Page.enable -> {"id":1,"result":{}}
+```
+
+浏览器目标返回 CDP 的“方法不存在”错误码 `-32601`，页面目标正常返回，说明故障的机制是连错目标。这次实验里 stderr 和端口文件都能读到，没有复现“日志先于文件出现”的时序，也没有复现测试里的偶发失败。
+
+### 端口文件还可能只写了一半
+
+第二个问题是防御性的：端口文件第一行是端口，如果读到时只写出了“52”，而真实端口是 52345，把它当端口会一直连错。提交说明和测试把这种情况单独列出，但没有记录这种半写状态在真实运行中出现过。
+
+## 解决办法
+
+把“怎样得到调试入口”抽成一个纯函数，输入是端口文件内容和 stderr 文本，输出是 HTTP 地址：
+
+```ts
+export function devtoolsHttpBase(
+  activePortFile: string | null,
+  stderrText: string,
+): string | null {
+  // 第一行端口、第二行路径；还没有换行时第一行可能没写完，先不用
+  const lines = activePortFile?.split("\n") ?? [];
+  const port = lines.length > 1 ? lines[0]?.trim() : undefined;
+  if (port && /^\d+$/.test(port)) return `http://127.0.0.1:${port}`;
+  const match = stderrText.match(/DevTools listening on ws:\/\/([^/\s]+)\//);
+  return match?.[1] ? `http://${match[1]}` : null;
+}
+```
+
+- 两个来源都只取主机和端口，不再使用 stderr 里的完整 ws 地址。
+- 端口文件第一行要有换行才用，并且必须全是数字，否则退回 stderr。
+- 连接流程统一走 `GET <base>/json/list`，在其中找 `type === "page"` 且带 `webSocketDebuggerUrl` 的目标，再去连这个页面地址。
+- 两个来源都还没出现时返回 `null`，调用方等 200 ms 再试，到截止时间仍没有就报“调试端口没起来”。
+
+## 验证结果
+
+新增的 `tests/platforms/xiaohongshu/cdp.test.ts` 有 5 条用例：
+
+| 场景                             | 预期                                       |
+| -------------------------------- | ------------------------------------------ |
+| 端口文件完整                     | 用文件第一行的端口                         |
+| 只有 stderr 地址                 | 取主机和端口，不使用 ws 地址               |
+| 端口文件只写了 `52` 等不完整内容 | 不用，退回 stderr；两边都没有则返回 `null` |
+| 第一行已有换行，第二行没写完     | 第一行可以用                               |
+| 文件和 stderr 都没有             | 返回 `null`                                |
+
+提交说明和进度文档记录整仓门禁全部通过：共享包 145 个测试、根包 1106 个（跳过 2 个）、真启动 Edge 的一组 8 个、网页 57 个。
+
+验证边界：偶发失败本身没有被稳定复现，也没有修复后的重复压测记录；上面的 5 条测试验证的是选择逻辑，Edge 159 上的实验验证的是“浏览器目标会拒绝页面命令”这个机制。是否彻底消除了偶发失败，只能说门禁里没有再出现。
+
+## 参考资料
+
+- [Chrome DevTools Protocol：HTTP 端点、浏览器目标与 DevToolsActivePort](https://chromedevtools.github.io/devtools-protocol/)

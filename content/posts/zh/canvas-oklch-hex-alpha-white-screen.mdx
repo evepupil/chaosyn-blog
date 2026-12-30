@@ -1,0 +1,94 @@
+---
+title: "主题色换成 oklch 后首页白屏，canvas 的 addColorStop 抛 SyntaxError，用 color-mix 加透明度解决"
+description: "主题主色改成 oklch 后，线上首页白屏而本地构建通过。canvas 渐变里给颜色拼十六进制透明度后缀，拼出的 oklch(...)55 不是合法颜色，addColorStop 抛 SyntaxError。改用 color-mix 生成带透明度的颜色。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "前端"
+draft: true
+pinned: false
+translationKey: "canvas-oklch-hex-alpha-white-screen"
+---
+
+一个 Next.js 项目的首页在线上整页白屏，本地 `build` 却一路通过。首页 Hero 区域用 canvas 画折线图，渐变颜色从主题变量 `--primary` 读取，再拼上 `55`、`00` 这样的十六进制后缀来加透明度。主题色改成 `oklch(...)` 之后，拼出来的 `oklch(...)55` 不是合法颜色，`CanvasGradient.addColorStop` 抛出 `SyntaxError`，没有错误边界接住，整个 React 树被卸载。把拼接换成 `color-mix(in srgb, 颜色 N%, transparent)` 后，同一段代码对 oklch、十六进制和 rgb 都适用。
+
+## 问题详情
+
+出问题的是 NextDevTpl 的营销首页。Hero 区域有一个用 `canvas` 绘制的折线面板，用到的版本取自修复提交前一刻的 `package.json`：Next.js 16.1.4、React 19.2.3、Tailwind CSS 4。
+
+绘制代码在 `useEffect` 里运行，先读出主题色，再给渐变和光晕加透明度：
+
+```ts
+const cs = getComputedStyle(document.documentElement);
+const accent = cs.getPropertyValue("--primary").trim() || "#0F5C57";
+
+grad.addColorStop(0, `${accent}55`);
+grad.addColorStop(1, `${accent}00`);
+// ...
+ctx.fillStyle = `${accent}22`;
+```
+
+2026-07-03 项目先后提交了新色板和整体重做的营销首页，`--primary` 变成 `oklch(0.40 0.072 184)`，Hero 的折线面板随首页一起重写；2026-07-07 提交 `29b4758` 修复白屏。提交说明把这次故障标为 P0，并强调「本地 build 抓不到（运行时浏览器才触发）」。仓库没有记录线上白屏持续了多久。
+
+## 排查与原因
+
+### 十六进制后缀只对十六进制有效
+
+`#0F5C57` 后面接 `55` 得到 `#0F5C5755`，是合法的八位十六进制颜色，最后两位是透明度。代码里的兜底值 `#0F5C57` 就是这种格式，所以这种拼法在主题色还是十六进制时一直正常。
+
+主题色换成 oklch 后，`getPropertyValue("--primary")` 读回的是声明里的文本 `oklch(0.40 0.072 184)`，拼接结果变成 `oklch(0.40 0.072 184)55`。括号后面多出两个字符，浏览器无法把它解析成 CSS 颜色。
+
+### addColorStop 对非法颜色抛异常
+
+MDN 对 `CanvasGradient.addColorStop()` 的说明是：`color` 不能解析成 CSS `<color>` 时抛出 `SyntaxError`。在本机的无头 Chromium 149 里重放这个调用，得到：
+
+```text
+SyntaxError: Failed to execute 'addColorStop' on 'CanvasGradient':
+The value provided ('oklch(0.40 0.072 184)55') could not be parsed as a color.
+```
+
+同一次重放里，`#0F5C57` 加 `55` 的写法没有报错。`ctx.fillStyle` 的行为不同：先把它设为 `#123456`，再赋值 `oklch(0.40 0.072 184)22`，读回的仍是 `#123456`，非法赋值被静默忽略。所以 Hero 里真正抛异常的是两处 `addColorStop`，`fillStyle` 那一处只会让光晕颜色错误，不会让页面崩溃。
+
+### 异常为什么变成白屏
+
+异常发生在 `useEffect` 里，调用栈上没有 `try/catch`，组件树上也没有错误边界。React 官方文档说明：从 React 16 起，没有被任何错误边界捕获的错误会让整个组件树卸载，页面因此变成空白。
+
+### 为什么构建没发现
+
+`getPropertyValue` 的返回值在 TypeScript 里只是 `string`，拼接后的字符串是否合法只有浏览器在运行时才会检查。服务端渲染和 `next build` 都不会执行 canvas 绘制代码。
+
+## 解决办法
+
+提交 `29b4758` 新增了一个辅助函数，用 `color-mix()` 生成带透明度的颜色，把三处拼接全部替换：
+
+```ts
+const withAlpha = (color: string, pct: number) =>
+  `color-mix(in srgb, ${color} ${pct}%, transparent)`;
+
+grad.addColorStop(0, withAlpha(accent, 33));
+grad.addColorStop(1, withAlpha(accent, 0));
+// ...
+ctx.fillStyle = withAlpha(accent, 13);
+```
+
+`color-mix(in srgb, 颜色 N%, transparent)` 表示取 N% 的原色、其余为透明，结果的透明度就是 N%。百分比由原来的十六进制透明度换算而来：`0x55` 约为 33%，`0x22` 约为 13%，`0x00` 为 0。MDN 标明 `color-mix()` 自 2023 年 5 月起在主流浏览器中可用，参数里的颜色可以是任意 CSS 颜色，提交说明写明它对 oklch、十六进制和 rgb 都适用，主题色以后换成别的格式也不必再改这里。
+
+这次修复只改了颜色的写法，没有给绘制代码加 `try/catch`，也没有加错误边界。
+
+## 验证结果
+
+- 提交说明给出了根因和三处替换，没有记录修复后在浏览器里打开首页的结果，仓库里也没有针对这个 Hero 组件的自动化测试。
+- 为了写这篇文章，在本机的无头 Chromium 149.0.7827.55（Windows）里单独重放了颜色字符串：
+  - `oklch(0.40 0.072 184)55` 传给 `addColorStop` 抛出上面的 `SyntaxError`；
+  - `#0F5C57` 加 `55` 不报错；
+  - `withAlpha` 生成的 `color-mix(...)`，不论输入是 `oklch(0.40 0.072 184)` 还是 `#0F5C57`，百分比取 33、13、0 时 `addColorStop` 和 `fillStyle` 都被接受。
+- `color-mix(in srgb, ...)` 把这个 oklch 颜色转到 sRGB 后，`fillStyle` 读回为 `color(srgb -0.0128384 0.32934 0.298045 / 0.13)`，红色分量略低于 0，说明这个深青色超出 sRGB 色域一点点。没有对比绘制出来的实际颜色，这里只能说明浏览器接受了这个值。
+
+验证的边界：重放只覆盖颜色字符串的解析，没有运行完整的首页，也没有复现白屏本身；白屏和「未捕获错误让整棵树卸载」的联系来自提交说明和 React 文档。
+
+## 参考资料
+
+- [MDN：CanvasGradient.addColorStop()](https://developer.mozilla.org/en-US/docs/Web/API/CanvasGradient/addColorStop)
+- [MDN：color-mix()](https://developer.mozilla.org/en-US/docs/Web/CSS/color_value/color-mix)
+- [React：Error Boundaries（未被捕获的错误会卸载整个组件树）](https://legacy.reactjs.org/docs/error-boundaries.html)

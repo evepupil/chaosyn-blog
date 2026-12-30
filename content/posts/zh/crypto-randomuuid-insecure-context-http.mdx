@@ -1,0 +1,117 @@
+---
+title: "用 HTTP 和局域网地址打开页面报 crypto.randomUUID is not a function 的解决办法"
+description: "管理台通过 http:// 加局域网地址访问时，调用 crypto.randomUUID() 抛 TypeError。该方法只在安全上下文里存在，而 getRandomValues() 不受限制。封装成 randomUUID、getRandomValues、Math.random 三级兜底即可。"
+published: "2026-12-30"
+locale: "zh-CN"
+tags:
+  - "postmortem"
+  - "前端"
+  - "JavaScript"
+draft: true
+pinned: false
+translationKey: "crypto-randomuuid-insecure-context-http"
+---
+
+一个前端管理台用 `http://` 加局域网地址打开时，点击「新建」「添加规则」「导入 CSV」这几处按钮会抛出 `TypeError: crypto.randomUUID is not a function`，换成 `localhost` 或 HTTPS 访问则一切正常。浏览器只在安全上下文里提供 `crypto.randomUUID()`，明文 HTTP 的非本机地址不属于安全上下文，这个方法在那里是 `undefined`。把生成 UUID 的调用封装成 `randomUUID`、`getRandomValues` 手拼 v4、`Math.random` 三级兜底后，三个入口都恢复了。
+
+## 问题详情
+
+出问题的是一个 Vite + React 管理台，部署在内网，没有配置 TLS，使用者直接访问类似 `http://intranet.example.com:8080` 的地址。页面里有三处代码用 `crypto.randomUUID()` 给前端新建的对象生成 id：给策略添加一项检测能力、添加自定义规则、导入词典 CSV。
+
+开发时都是通过 `localhost` 调试，没有发现问题。部署到内网之后，用上面这种地址打开，点击上述任一按钮都会直接报错：
+
+```text
+TypeError: crypto.randomUUID is not a function
+```
+
+操作在这一步中断，新对象没有创建出来。
+
+## 排查与原因
+
+报错说的是 `crypto.randomUUID` 不是函数，不是调用过程中出了错：属性本身是 `undefined`。在同一个页面里分别用 `localhost` 和本机的局域网地址打开，把相关属性打印出来，结果不同：
+
+| 访问地址                   | `window.isSecureContext` | `typeof crypto.randomUUID` | `typeof crypto.getRandomValues` |
+| -------------------------- | ------------------------ | -------------------------- | ------------------------------- |
+| `http://localhost:18080`   | `true`                   | `function`                 | `function`                      |
+| `http://<局域网 IP>:18080` | `false`                  | `undefined`                | `function`                      |
+
+按 MDN 的说明，`Crypto.randomUUID()` 标注为仅在安全上下文可用。顶层页面只有走 HTTPS，或者来自 `localhost` 这类回环地址时，才算安全上下文；`http://` 加局域网地址或域名不算。`Crypto.getRandomValues()` 是 `Crypto` 接口里唯一可以在非安全上下文使用的成员，同一页面上它是 `function`。
+
+这个问题不会在编译阶段暴露。以 TypeScript 5.9.3 的 `lib.dom.d.ts` 为例，它把 `randomUUID()` 声明成 `Crypto` 上一定存在的方法，没有可选标记，类型检查看不出运行环境里它可能缺失。
+
+## 解决办法
+
+不能要求所有使用者都改用 HTTPS 时，在应用里封装一个 `uuidv4()`，按可用能力依次降级：
+
+1. `crypto.randomUUID()` 存在就直接用；
+2. 否则用 `crypto.getRandomValues()` 填 16 个随机字节，手工设置版本位和变体位后格式化；
+3. `crypto` 整个不存在时，才用 `Math.random()` 填这 16 个字节。
+
+下面是提交里的实现，省略了注释：
+
+```ts
+export function uuidv4(): string {
+  const c: Crypto | undefined =
+    typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+
+  if (c && typeof c.randomUUID === "function") {
+    return c.randomUUID();
+  }
+
+  const bytes = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === "function") {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80; // variant 10xx
+
+  const hex: string[] = [];
+  for (let i = 0; i < 256; i++) hex.push((i + 0x100).toString(16).slice(1));
+  const b = bytes;
+  return (
+    hex[b[0]!]! +
+    hex[b[1]!]! +
+    hex[b[2]!]! +
+    hex[b[3]!]! +
+    "-" +
+    hex[b[4]!]! +
+    hex[b[5]!]! +
+    "-" +
+    hex[b[6]!]! +
+    hex[b[7]!]! +
+    "-" +
+    hex[b[8]!]! +
+    hex[b[9]!]! +
+    "-" +
+    hex[b[10]!]! +
+    hex[b[11]!]! +
+    hex[b[12]!]! +
+    hex[b[13]!]! +
+    hex[b[14]!]! +
+    hex[b[15]!]!
+  );
+}
+```
+
+两处位运算保证结果是合法的 v4 UUID：第 7 个字节的高 4 位固定为 `0100`，表示版本 4；第 9 个字节的高 2 位固定为 `10`，表示 RFC 4122 变体。漏掉其中任何一步，得到的字符串就不是合法的 v4 UUID。
+
+三处 `crypto.randomUUID()` 调用全部换成了 `uuidv4()`。
+
+第三级的 `Math.random()` 不是密码学安全的随机数。这里生成的 id 只用作前端列表的 key 和提交给后端的对象标识，不承担保密作用。需要不可预测的值，例如令牌、会话标识，不能走这个兜底，应由后端生成，或者让页面跑在 HTTPS 下。从部署角度看，给内网服务配上 TLS，或者把端口转发到本机用 `localhost` 访问，也能让 `randomUUID()` 恢复可用，这是更彻底的做法。
+
+## 验证结果
+
+提交 `72284b6` 的说明里只记录了类型检查、lint 和构建通过，没有写在明文 HTTP 页面上点击复验的结果。下面的验证是后来补做的：
+
+- 浏览器行为：用 Node 起一个静态页面，Microsoft Edge 159.0.4402.78 无头模式分别通过 `localhost` 和本机局域网 IP 访问，得到上文表格的结果。通过局域网 IP 访问时，调用 `crypto.randomUUID()` 抛出 `TypeError: crypto.randomUUID is not a function`；同一页面里用 `getRandomValues` 手拼的 v4 UUID 正常生成。
+- 三级兜底：Node v24.22.1 下直接加载提交里的 `uuid.ts`。替换 `globalThis.crypto` 的方式分别模拟三种环境（完整的 `crypto`、只有 `getRandomValues` 的对象、没有 `crypto`），每种生成 1000 个 id，都符合 v4 的格式（版本位为 4，变体位为 8、9、a 或 b），且互不重复。
+
+第三级只在 Node 里用去掉 `crypto` 的方式验证过。在浏览器里，`getRandomValues` 在非安全上下文也可用，所以没有触发过这一级。也没有在真实管理台的三个页面上重新点击验证。
+
+## 参考资料
+
+- [MDN：Crypto.randomUUID()](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/randomUUID)
+- [MDN：Crypto.getRandomValues()](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues)
+- [MDN：Secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)
